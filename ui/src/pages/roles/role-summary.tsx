@@ -16,11 +16,13 @@ function othersLabel(definition: RoleDefinition) {
 /** One line for the role list: session reach, sandbox, agents and admin. */
 export function roleFacts(definition: RoleDefinition, agentCount: number): string {
   const parts = [
-    definition.sessions.others === "invited"
-      ? t("rolesOptions.others.invited.label") +
-        " · " +
-        t("rolesOptions.access." + (definition.sessions.maxInvitedAccess ?? "read") + ".label")
-      : othersLabel(definition),
+    isAdminRole(definition)
+      ? t("rolesPage.summaryAdminSessions")
+      : definition.sessions.others === "invited"
+        ? t("rolesOptions.others.invited.label") +
+          " · " +
+          t("rolesOptions.access." + (definition.sessions.maxInvitedAccess ?? "read") + ".label")
+        : othersLabel(definition),
   ];
   if (definition.sandbox === "required") {
     parts.push(t("rolesPage.summarySandboxed"));
@@ -82,6 +84,9 @@ export function RoleSummary(props: {
         <h3>{t("rolesPage.othersSessions")}</h3>
         <ul>
           <Switch>
+            <Match when={isAdminRole(d())}>
+              <li>{t("rolesPage.summaryAdminSessions")}</li>
+            </Match>
             <Match when={d().sessions.others === "none"}>
               <li class="roles-summary__muted">{t("rolesPage.summaryNone")}</li>
             </Match>
@@ -107,7 +112,9 @@ export function RoleSummary(props: {
               <li>{t("rolesPage.summaryWrite")}</li>
             </Match>
           </Switch>
-          <li class="roles-summary__muted">{t("rolesPage.summaryPrivate")}</li>
+          <Show when={!isAdminRole(d())}>
+            <li class="roles-summary__muted">{t("rolesPage.summaryPrivate")}</li>
+          </Show>
         </ul>
       </div>
     </div>
