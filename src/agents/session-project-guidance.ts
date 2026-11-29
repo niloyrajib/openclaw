@@ -47,8 +47,8 @@ export function isSessionProjectMoveEligible(
   );
 }
 
-/** An automation run admitted for the owner's own direct chat, with the owner's bit. */
-function isOwnerAutomationInOwnChat(params: {
+/** An automation admitted with the owner's bit, in the direct session it was scheduled for. */
+function isOwnerAutomationInItsDirectSession(params: {
   sessionKey?: string;
   entry?: InternalSessionEntry;
   operationalRunInstance?: OperationalRunInstanceRef;
@@ -62,9 +62,10 @@ function isOwnerAutomationInOwnChat(params: {
 }
 
 /**
- * The harness requests this guidance only if it actually offers session_project. The owner's
- * automations in their own direct chat keep it too, so that chat's prompt stays the same;
- * groups and other people's chats show it only on the owner's own turns.
+ * The harness requests this guidance only if it actually offers session_project. An owner's
+ * automation keeps it in the direct session it was scheduled for, so that prompt stays the same.
+ * This checks who scheduled the job, not whose chat it is: another person's direct chat or a
+ * shared Control UI session sees it too. Groups show it only on the owner's own turns.
  */
 export function sessionProjectGuidanceSource(params: {
   workspaceDir: string;
@@ -83,7 +84,7 @@ export function sessionProjectGuidanceSource(params: {
     !entry ||
     !isSessionProjectMoveEligible(config, agentId, entry, params.workspaceDir) ||
     !sessionKey ||
-    !(params.senderIsOwner || operatorAuthority || isOwnerAutomationInOwnChat(params))
+    !(params.senderIsOwner || operatorAuthority || isOwnerAutomationInItsDirectSession(params))
   ) {
     return undefined;
   }
