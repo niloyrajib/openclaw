@@ -3,12 +3,13 @@ import { canonicalizeMainSessionAlias } from "../config/sessions/main-session.js
 import { isUnboundProjectSession } from "../config/sessions/session-project-eligibility.js";
 import type { InternalSessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { readScheduledMemoryParent } from "../cron/execution-context-registry.js";
 import type { SessionProjectRequester } from "../gateway/session-project-move-policy.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import type { MemoryAudience } from "../plugins/memory-provider-types.js";
 import { normalizeSessionKeyPreservingOpaquePeerIds } from "../sessions/session-key-utils.js";
 import { resolveUserPath } from "../utils.js";
 import { resolveAgentWorkspaceDir } from "./agent-scope.js";
+import type { OperationalRunInstanceRef } from "./operational-run-instance.js";
 
 /** Home is identified by routing configuration, not its label or workspace path. */
 export function isHomeProjectSession(
@@ -46,11 +47,24 @@ export function isSessionProjectMoveEligible(
   );
 }
 
+/** An automation run admitted for the owner's own direct chat, with the owner's bit. */
+function isOwnerAutomationInOwnChat(params: {
+  sessionKey?: string;
+  entry?: InternalSessionEntry;
+  operationalRunInstance?: OperationalRunInstanceRef;
+}): boolean {
+  const scheduled = readScheduledMemoryParent(params.operationalRunInstance);
+  return (
+    scheduled?.senderIsOwner === true &&
+    scheduled.sessionKey === params.sessionKey &&
+    params.entry?.chatType === "direct"
+  );
+}
+
 /**
- * The harness requests this guidance only if it actually offers session_project. A turn the
- * Gateway starts (an automation, a completion) has no sender: it keeps the guidance only in the
- * owner's private chat, where its memory audience is owner-private, so in a chat other people
- * write in only the owner's own turns show the list.
+ * The harness requests this guidance only if it actually offers session_project. The owner's
+ * automations in their own direct chat keep it too, so that chat's prompt stays the same;
+ * groups and other people's chats show it only on the owner's own turns.
  */
 export function sessionProjectGuidanceSource(params: {
   workspaceDir: string;
@@ -60,6 +74,7 @@ export function sessionProjectGuidanceSource(params: {
   entry?: InternalSessionEntry;
   senderIsOwner?: boolean;
   operatorAuthority?: SessionProjectRequester;
+  operationalRunInstance?: OperationalRunInstanceRef;
 }) {
   const { config, agentId, sessionKey, entry, operatorAuthority } = params;
   if (
@@ -67,16 +82,12 @@ export function sessionProjectGuidanceSource(params: {
     !agentId ||
     !entry ||
     !isSessionProjectMoveEligible(config, agentId, entry, params.workspaceDir) ||
-    !sessionKey
+    !sessionKey ||
+    !(params.senderIsOwner || operatorAuthority || isOwnerAutomationInOwnChat(params))
   ) {
     return undefined;
   }
-  const requested = params.senderIsOwner || operatorAuthority;
-  // The runner resolves the turn's memory audience after this source, so it arrives with the call.
-  return async (memoryAudience?: MemoryAudience) => {
-    if (!requested && memoryAudience?.kind !== "owner-private") {
-      return undefined;
-    }
+  return async () => {
     const { canChooseSessionProject, listSessionProjects } =
       await import("../gateway/session-project-move-policy.js");
     if (!canChooseSessionProject(config, sessionKey, entry, operatorAuthority)) {

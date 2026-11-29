@@ -592,7 +592,7 @@ describe("gateway client capability tool filtering", () => {
       };
       const capability =
         runtime === "embedded"
-          ? await prepareAttemptSystemPromptAdditions({ ...run, requester: run })
+          ? await prepareAttemptSystemPromptAdditions(run)
           : buildCliMcpGrantContext({
               run,
               config,

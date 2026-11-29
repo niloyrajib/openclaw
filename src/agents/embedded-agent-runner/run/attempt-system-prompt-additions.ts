@@ -39,8 +39,8 @@ export async function prepareAttemptSystemPromptAdditions(params: {
   storePath?: string;
   toolsAllow?: string[];
   entry?: InternalSessionEntry;
-  /** Who started this turn; the project guidance is shown only to requesters who may move it. */
-  requester?: { senderIsOwner?: boolean; admittedRunContext?: AdmittedRunContext };
+  senderIsOwner?: boolean;
+  admittedRunContext?: AdmittedRunContext;
 }) {
   let extraSystemPrompt = params.extraSystemPrompt;
   const incognito =
@@ -121,10 +121,9 @@ export async function prepareAttemptSystemPromptAdditions(params: {
             agentId: params.agentId,
             sessionKey: params.sessionKey,
             entry: params.entry,
-            senderIsOwner: params.requester?.senderIsOwner,
-            operatorAuthority: readAdmittedRunOperatorAuthority(
-              params.requester?.admittedRunContext,
-            ),
+            senderIsOwner: params.senderIsOwner,
+            operatorAuthority: readAdmittedRunOperatorAuthority(params.admittedRunContext),
+            operationalRunInstance: params.admittedRunContext?.operationalRunInstance,
           }),
         }
       : {}),
