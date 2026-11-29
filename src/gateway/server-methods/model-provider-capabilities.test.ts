@@ -5,32 +5,33 @@ import { loadPluginManifest } from "../../plugins/manifest.js";
 import { createPluginMetadataSnapshotFixture } from "../../plugins/plugin-metadata.test-support.js";
 import { resolveModelProviderCapabilities } from "./model-provider-capabilities.js";
 
-function bundledPlugin(id: string) {
-  const rootDir = path.resolve("extensions", id);
-  const loaded = loadPluginManifest(rootDir, false);
-  if (!loaded.ok) {
-    throw new Error(loaded.error);
-  }
-  const { manifest } = loaded;
-  return {
-    id: manifest.id,
-    rootDir,
-    origin: "bundled" as const,
-    providers: manifest.providers,
-    providerAuthChoices: manifest.providerAuthChoices,
-  };
-}
-
-function resolveCapabilities(pluginId: string, config: OpenClawConfig = {}) {
+function bundledCapabilities(pluginIds: string[], config: OpenClawConfig) {
+  const metadataSnapshot = createPluginMetadataSnapshotFixture({
+    plugins: pluginIds.map((pluginId) => {
+      const rootDir = path.resolve("extensions", pluginId);
+      const loaded = loadPluginManifest(rootDir, false);
+      if (!loaded.ok) {
+        throw new Error(loaded.error);
+      }
+      const { manifest } = loaded;
+      return {
+        id: manifest.id,
+        rootDir,
+        origin: "bundled" as const,
+        providers: manifest.providers,
+        providerAuthChoices: manifest.providerAuthChoices,
+      };
+    }),
+  });
   return resolveModelProviderCapabilities({
     config,
-    metadataSnapshot: createPluginMetadataSnapshotFixture({ plugins: [bundledPlugin(pluginId)] }),
+    metadataSnapshot,
     workspaceDir: path.resolve("workspace-fixture"),
   }).capabilities;
 }
 
 it("offers Meta API keys and Muse device sign-in before the Muse runtime is installed or enabled", () => {
-  const capabilities = resolveCapabilities("meta", {
+  const capabilities = bundledCapabilities(["meta"], {
     plugins: { entries: { meta: { enabled: true }, muse: { enabled: false } } },
   });
 
@@ -50,8 +51,20 @@ it("offers Meta API keys and Muse device sign-in before the Muse runtime is inst
   });
 });
 
+it("tells the catalog which providers share a manifest group", () => {
+  const capabilities = bundledCapabilities(["google", "minimax"], {
+    plugins: { entries: { google: { enabled: true }, minimax: { enabled: true } } },
+  });
+  const groupOf = (provider: string) =>
+    capabilities.find((entry) => entry.provider === provider)?.groupId;
+
+  expect(groupOf("google")).toBe("google");
+  expect(groupOf("minimax")).toBe("minimax");
+  expect(groupOf("minimax-portal")).toBe("minimax");
+});
+
 it("offers llmman a quick API-key setup", () => {
-  expect(resolveCapabilities("llmman")).toMatchObject([
+  expect(bundledCapabilities(["llmman"], {})).toMatchObject([
     { provider: "llmman", apiKeySupported: true, quickApiKeySetup: true },
   ]);
 });
