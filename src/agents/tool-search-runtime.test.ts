@@ -631,6 +631,53 @@ describe("Tool Search catalog indexing", () => {
 });
 
 describe("Tool Search catalog side-effect budget", () => {
+  it("blocks a second dispatcher in-flight while an accepted call is still running", async () => {
+    // Issue #204076 shipped behaviour: both dispatchers are admitted before any
+    // completion, but the resolved target is busy — the budget must refuse the
+    // second call instead of letting two side effects land. (Gateway e2e
+    // proved this race: marker file received two executions.)
+    let executed = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const deliver: AnyAgentTool = {
+      name: "deliver_mail",
+      label: "deliver_mail",
+      description: "Send a message",
+      parameters: Type.Object({ dest: Type.String() }),
+      sideEffect: true,
+      execute: vi.fn(async () => {
+        executed += 1;
+        await gate;
+        return { content: [{ type: "text", text: `sent ${executed}` }], details: { ok: true } };
+      }),
+    };
+    const budgetState = createSideEffectBudgetState();
+    const catalogRef = createToolSearchCatalogRef();
+    registerHeadlessToolSearchCatalog({ catalogRef, tools: [deliver] });
+    const config = { tools: { toolSearch: { enabled: true, mode: "tools" } } } as never;
+    const runtime = new ToolSearchRuntime(
+      { catalogRef, sideEffectBudgetState: budgetState },
+      resolveToolSearchConfig(config),
+      { validateInput: true },
+    );
+
+    const first = runtime.call("deliver_mail", { dest: "a" });
+    // Let the first call start executing before the second dispatcher arrives.
+    await vi.waitFor(() => expect(executed).toBe(1));
+    const second = await runtime.call("deliver_mail", { dest: "b" });
+    expect(second).toMatchObject({
+      result: {
+        details: { status: "blocked", deniedReason: "side_effect_budget" },
+        terminate: true,
+      },
+    });
+    release();
+    await first;
+    expect(executed).toBe(1);
+  });
+
   it("charges the resolved target tool and blocks a second dispatch against shared state", async () => {
     let executed = 0;
     const deliver: AnyAgentTool = {
