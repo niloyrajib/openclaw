@@ -125,7 +125,9 @@ export type EmbeddedRunAttemptParams = EmbeddedRunAttemptBase & {
   sessionReadScopeKey?: string;
   admittedRunContext: NonNullable<RunEmbeddedAgentParams["admittedRunContext"]>;
   /** Looks up move destinations under the admitted requester when the harness offers session_project. */
-  prepareSessionProjectGuidance?: () => Promise<string | undefined>;
+  prepareSessionProjectGuidance?: (
+    memoryAudience?: import("../../../plugins/memory-provider-types.js").MemoryAudience,
+  ) => Promise<string | undefined>;
   sessionProjectMoveEligible?: boolean;
   /**
    * Run-owned start timestamp captured by the embedded-run orchestrator before

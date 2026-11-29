@@ -1,4 +1,4 @@
-// Gateway-started turns may show the project list; only the tool decides who may move the chat.
+// An automation in the owner's private chat may show the project list; only the tool decides moves.
 import { expect, it, vi } from "vitest";
 import { createSessionProjectTool } from "./session-project-tool.js";
 

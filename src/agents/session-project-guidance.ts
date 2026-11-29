@@ -5,10 +5,7 @@ import type { InternalSessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { SessionProjectRequester } from "../gateway/session-project-move-policy.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import {
-  isHostGeneratedInputProvenance,
-  type InputProvenance,
-} from "../sessions/input-provenance.js";
+import type { MemoryAudience } from "../plugins/memory-provider-types.js";
 import { normalizeSessionKeyPreservingOpaquePeerIds } from "../sessions/session-key-utils.js";
 import { resolveUserPath } from "../utils.js";
 import { resolveAgentWorkspaceDir } from "./agent-scope.js";
@@ -49,7 +46,12 @@ export function isSessionProjectMoveEligible(
   );
 }
 
-/** The harness requests this guidance only if it actually offers session_project. */
+/**
+ * The harness requests this guidance only if it actually offers session_project. A turn the
+ * Gateway starts (an automation, a completion) has no sender: it keeps the guidance only in the
+ * owner's private chat, where its memory audience is owner-private, so in a chat other people
+ * write in only the owner's own turns show the list.
+ */
 export function sessionProjectGuidanceSource(params: {
   workspaceDir: string;
   config?: OpenClawConfig;
@@ -58,7 +60,6 @@ export function sessionProjectGuidanceSource(params: {
   entry?: InternalSessionEntry;
   senderIsOwner?: boolean;
   operatorAuthority?: SessionProjectRequester;
-  inputProvenance?: InputProvenance;
 }) {
   const { config, agentId, sessionKey, entry, operatorAuthority } = params;
   if (
@@ -66,18 +67,16 @@ export function sessionProjectGuidanceSource(params: {
     !agentId ||
     !entry ||
     !isSessionProjectMoveEligible(config, agentId, entry, params.workspaceDir) ||
-    !sessionKey ||
-    // Turns the Gateway starts (completions, automations, sessions_send) keep the session's
-    // prompt; only a person who may not choose projects drops it. session_project gates calls.
-    !(
-      params.senderIsOwner ||
-      operatorAuthority ||
-      isHostGeneratedInputProvenance(params.inputProvenance)
-    )
+    !sessionKey
   ) {
     return undefined;
   }
-  return async () => {
+  const requested = params.senderIsOwner || operatorAuthority;
+  // The runner resolves the turn's memory audience after this source, so it arrives with the call.
+  return async (memoryAudience?: MemoryAudience) => {
+    if (!requested && memoryAudience?.kind !== "owner-private") {
+      return undefined;
+    }
     const { canChooseSessionProject, listSessionProjects } =
       await import("../gateway/session-project-move-policy.js");
     if (!canChooseSessionProject(config, sessionKey, entry, operatorAuthority)) {

@@ -6,7 +6,6 @@ import type { InternalSessionEntry } from "../../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import { hasPairedCardRenderer } from "../../../infra/device-pairing.js";
 import { isIncognitoSessionKey } from "../../../routing/session-key.js";
-import type { InputProvenance } from "../../../sessions/input-provenance.js";
 import { isIncognitoOpenClawAgentSqlitePath } from "../../../state/openclaw-agent-db.js";
 import {
   readAdmittedRunOperatorAuthority,
@@ -41,11 +40,7 @@ export async function prepareAttemptSystemPromptAdditions(params: {
   toolsAllow?: string[];
   entry?: InternalSessionEntry;
   /** Who started this turn; the project guidance is shown only to requesters who may move it. */
-  requester?: {
-    senderIsOwner?: boolean;
-    inputProvenance?: InputProvenance;
-    admittedRunContext?: AdmittedRunContext;
-  };
+  requester?: { senderIsOwner?: boolean; admittedRunContext?: AdmittedRunContext };
 }) {
   let extraSystemPrompt = params.extraSystemPrompt;
   const incognito =
@@ -130,7 +125,6 @@ export async function prepareAttemptSystemPromptAdditions(params: {
             operatorAuthority: readAdmittedRunOperatorAuthority(
               params.requester?.admittedRunContext,
             ),
-            inputProvenance: params.requester?.inputProvenance,
           }),
         }
       : {}),

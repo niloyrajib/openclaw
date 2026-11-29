@@ -1330,7 +1330,7 @@ async function prepareCliRunContextWithinReadFence(
         : await prepareCliSystemPrompt({
             preparedTtsPreferences: params.preparedTtsPreferences,
             preparedSessionEntry: params.sessionEntry,
-            requester: params,
+            requester: { ...params, memoryAudience: turnAudience.memoryAudience },
             workspaceDir,
             cwd,
             config: params.config,

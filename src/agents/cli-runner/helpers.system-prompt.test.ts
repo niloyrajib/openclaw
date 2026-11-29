@@ -247,7 +247,7 @@ describe("buildCliAgentSystemPrompt", () => {
     expect(prompt).not.toContain("current source is default target");
   });
 
-  it("keeps the session project section across automation and peer turns of an owner conversation", async () => {
+  it("keeps the session project section on automation turns only in the owner's private chat", async () => {
     const workspaceDir = "/workspace";
     vi.spyOn(projects, "listProjectRegistry").mockResolvedValue([
       {
@@ -258,40 +258,39 @@ describe("buildCliAgentSystemPrompt", () => {
       },
       { id: "website", displayName: "Website", source: "registered", repoRoot: "/website" },
     ]);
-    // One conversation, session_project offered on every turn; only the turn's source changes.
+    // One conversation, session_project offered on every turn; only the turn's requester changes.
+    const sessionKey = "agent:main:telegram:direct:1222";
     const turn = (requester: Parameters<typeof prepareCliSystemPrompt>[0]["requester"]) =>
       prepareCliSystemPrompt({
         workspaceDir,
         config: { agents: { entries: { main: { workspace: workspaceDir } } } },
         agentId: "main",
-        sessionKey: "agent:main:telegram:direct:1222",
+        sessionKey,
         sessionId: "chat",
         preparedSessionEntry: { sessionId: "chat", updatedAt: 1 },
         tools: [createStubTool("session_project")],
         modelDisplay: "claude-cli/opus",
         requester,
       });
-    const owner = () => turn({ senderIsOwner: true });
-    const automation = { kind: "internal_system", sourceTool: "cron_execution" } as const;
-    const peer = {
-      kind: "inter_session",
-      sourceTool: "sessions_send",
-      sourceSessionKey: "agent:main:other",
+    const ownerPrivate = { kind: "owner-private", agentId: "main" } as const;
+    const shared = {
+      kind: "conversation",
+      agentId: "main",
+      sessionKey,
+      sessionId: "chat",
     } as const;
 
-    const first = await owner();
+    const first = await turn({ senderIsOwner: true, memoryAudience: ownerPrivate });
     expect(first).toContain("## Session project");
     expect(first).toContain('{"id":"website","name":"Website"}');
-    for (const inputProvenance of [automation, peer]) {
-      // Gateway-started turns carry no sender and no operator authority.
-      expect(await turn({ senderIsOwner: false, inputProvenance })).toBe(first);
-      expect(await owner()).toBe(first);
+    // An automation has no sender and no operator; in the owner's private chat the prompt stays.
+    expect(await turn({ senderIsOwner: false, memoryAudience: ownerPrivate })).toBe(first);
+    // Where other people write, or with no audience, only the owner's own turns show the list.
+    for (const memoryAudience of [shared, undefined]) {
+      const automation = await turn({ senderIsOwner: false, memoryAudience });
+      expect(automation).not.toContain("## Session project");
+      expect(automation).not.toContain("Website");
     }
-    // A person who may not choose projects never sees the list.
-    for (const inputProvenance of [undefined, { kind: "external_user" } as const]) {
-      const outside = await turn({ senderIsOwner: false, inputProvenance });
-      expect(outside).not.toContain("## Session project");
-      expect(outside).not.toContain("Website");
-    }
+    expect(await turn({ senderIsOwner: true, memoryAudience: shared })).toContain("Website");
   });
 });

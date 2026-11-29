@@ -10,6 +10,7 @@ import {
 } from "../../infra/active-node-context.js";
 import { labelRuntimeContextText } from "../../llm/types.js";
 import type { CliBackendConfig, CliBackendPromptContext } from "../../plugins/cli-backend.types.js";
+import type { MemoryAudience } from "../../plugins/memory-provider-types.js";
 import { annotateInterSessionPromptText } from "../../sessions/input-provenance.js";
 import { settleCurrentReadPreparations } from "../../shared/current-read-authority.js";
 import { prepareTtsPreferences } from "../../tts/tts-preferences.js";
@@ -216,11 +217,11 @@ export async function prepareCliSystemPrompt({
   | "requesterProfileId"
   | "prepareSessionProjectGuidance"
 > & {
-  /** Run admission and turn source: they decide whether this turn sees the project guidance. */
+  /** Admission, sender and memory audience decide whether this turn sees the project guidance. */
   requester?: Pick<
     RunCliAgentParams,
-    "admittedRunContext" | "preparedRunAdmission" | "senderIsOwner" | "inputProvenance"
-  >;
+    "admittedRunContext" | "preparedRunAdmission" | "senderIsOwner"
+  > & { memoryAudience?: MemoryAudience };
 }): Promise<string> {
   const { buildCliAgentSystemPrompt } = await import("./helpers.js");
   const operatorAuthority = requester && readRunOperatorAuthority(requester);
@@ -264,19 +265,20 @@ export async function prepareCliSystemPrompt({
     ] as const,
   );
   const runtimeCwd = params.cwd?.trim() || params.workspaceDir;
+  const projectGuidance = sessionProjectGuidanceSource({
+    workspaceDir: runtimeCwd,
+    config: params.config,
+    agentId: params.agentId,
+    sessionKey: params.sessionKey,
+    entry: params.preparedSessionEntry,
+    senderIsOwner: requester?.senderIsOwner,
+    operatorAuthority,
+  });
   return buildCliAgentSystemPrompt({
     ...params,
     requesterProfileId,
-    prepareSessionProjectGuidance: sessionProjectGuidanceSource({
-      workspaceDir: runtimeCwd,
-      config: params.config,
-      agentId: params.agentId,
-      sessionKey: params.sessionKey,
-      entry: params.preparedSessionEntry,
-      senderIsOwner: requester?.senderIsOwner,
-      operatorAuthority,
-      inputProvenance: requester?.inputProvenance,
-    }),
+    prepareSessionProjectGuidance:
+      projectGuidance && (() => projectGuidance(requester?.memoryAudience)),
     preparedRepoRoot: await prepareAgentPromptRepoRoot({
       sessionId: params.sessionId,
       config: params.config,
