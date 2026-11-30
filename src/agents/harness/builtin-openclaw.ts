@@ -100,6 +100,12 @@ export function createOpenClawAgentHarness(): AgentHarnessV2 {
       const attempt = {
         ...(params as EmbeddedRunAttemptParams),
         ...(currentInboundContext ? { currentInboundContext } : {}),
+        // The shared completed-effect budget map must survive the harness
+        // handoff; without it the Agent and catalog dispatch create private
+        // maps and enforcement never engages (#204076).
+        ...("sideEffectBudgetState" in params && params.sideEffectBudgetState
+          ? { sideEffectBudgetState: params.sideEffectBudgetState }
+          : {}),
         supportsTurnScopedToolRestrictions: harnessSupportsTurnScopedToolRestrictions(harness),
       };
       // Isolated completions never need the full runner. Capture invocation state before loading it.
