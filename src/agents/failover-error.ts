@@ -26,6 +26,7 @@ import {
   findErrorProperty,
   isFailoverError,
   isTimeoutError,
+  NO_REAUTH_HINT_ERROR_CODES,
   readDirectErrorCode,
   readDirectErrorMessage,
   type CliTimeoutContext,
@@ -523,7 +524,7 @@ export function resolveFailoverReasonFromError(
 
 /** Build a copy-pasteable reauthentication hint for attributed auth failures. */
 export function buildFailoverRemediationHint(err: unknown): string | undefined {
-  if (!isFailoverError(err) || err.code === "selected_auth_profile_unavailable") {
+  if (!isFailoverError(err) || NO_REAUTH_HINT_ERROR_CODES.has(err.code)) {
     return undefined;
   }
   if (err.reason !== "auth" && err.reason !== "auth_permanent") {
