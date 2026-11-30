@@ -1,6 +1,6 @@
 // Agent Core tests cover the arguments-only tool repeat guard.
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { captureAgent, makeCall, makeTool } from "./agent-loop.test-support.js";
 import { setInternalToolRepeatPolicy } from "./internal-hooks.js";
 import {
@@ -280,6 +280,46 @@ describe("completed-effect budget (side_effect_budget)", () => {
     // First (failed) and second (successful) run; the third is blocked.
     expect(executed).toHaveLength(2);
   });
+
+  it("documents the direct-batch concurrency limit: completions-only accounting admits both calls", async () => {
+    // #204076 P1 (still open in agent-core): runAgentLoop's completed-effect
+    // budget charges successful completions only, with no pending-occupancy
+    // reservation, so two same-tool calls admitted in one assistant batch can
+    // both execute. Catalog dispatch is guarded by the catalog runtime; the
+    // direct loop requires admission-time reservations to close fully. This
+    // test pins the current documented behaviour — if reservations land and
+    // only one body runs, flip the expectation rather than deleting it.
+    const executed: string[] = [];
+    let openBodies = 0;
+    let maxOpen = 0;
+    let unblock!: () => void;
+    const block = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const deliver: AgentTool = {
+      ...makeTool("deliver", executed),
+      sideEffect: true,
+      execute: async () => {
+        openBodies += 1;
+        maxOpen = Math.max(maxOpen, openBodies);
+        await block;
+        executed.push("deliver");
+        return { content: [{ type: "text", text: "sent" }], details: { ok: true } };
+      },
+    };
+    const { agent } = captureAgent([deliver], {}, [
+      [makeCall("deliver", { to: "a" }, "d1"), makeCall("deliver", { to: "b" }, "d2")],
+      answer,
+    ]);
+    const settled = agent.prompt("start");
+    await vi.waitFor(() => expect(openBodies).toBe(2));
+    unblock();
+    await settled;
+    expect(maxOpen).toBe(2);
+    expect(executed).toEqual(["deliver", "deliver"]);
+  });
+
+
 
   it("honours a per-tool numeric budget", async () => {
     const executed: string[] = [];

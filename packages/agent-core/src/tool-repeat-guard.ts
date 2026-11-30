@@ -31,7 +31,14 @@ export type ToolRepeatState = { key?: string; count: number };
  * payloads cannot evade the budget, and independent of the consecutive streak
  * so alternating call signatures cannot reset it.
  */
-export type SideEffectBudgetState = { counts: Map<string, number> };
+export type SideEffectBudgetState = {
+  counts: Map<string, number>;
+  /** Admitted-but-not-yet-settled side-effect executions per tool. Charged at
+   * admission and released when the call settles, so a parallel batch (which
+   * prepares every call before any body launches) cannot admit more calls of
+   * one target than its declared capacity. */
+  pending: Map<string, number>;
+};
 
 export type SideEffectVerdict = {
   kind: "stop";
@@ -60,11 +67,39 @@ export function resetToolRepeatState(state: ToolRepeatState): void {
 }
 
 export function createSideEffectBudgetState(): SideEffectBudgetState {
-  return { counts: new Map() };
+  return { counts: new Map(), pending: new Map() };
 }
 
 export function resetSideEffectBudgetState(state: SideEffectBudgetState): void {
   state.counts.clear();
+  state.pending.clear();
+}
+
+/** Reserve one capacity unit for an admitted side-effecting call. Returns the
+ * occupied count (completed + pending) observed, or undefined when the tool is
+ * not budget-enrolled. The caller releases via releaseSideEffectReservation(). */
+export function reserveSideEffectBudget(
+  state: SideEffectBudgetState,
+  toolName: string,
+  tool: AgentTool | undefined,
+): number | undefined {
+  if (!tool || (tool.sideEffect !== true && typeof tool.sideEffect !== "number")) {
+    return undefined;
+  }
+  const occupied = (state.counts.get(toolName) ?? 0) + (state.pending.get(toolName) ?? 0);
+  state.pending.set(toolName, (state.pending.get(toolName) ?? 0) + 1);
+  return occupied + 1;
+}
+
+/** Release a reservation taken by reserveSideEffectBudget(); must run exactly
+ * once per admitted call on every settle path. */
+export function releaseSideEffectReservation(state: SideEffectBudgetState, toolName: string): void {
+  const remaining = (state.pending.get(toolName) ?? 1) - 1;
+  if (remaining <= 0) {
+    state.pending.delete(toolName);
+  } else {
+    state.pending.set(toolName, remaining);
+  }
 }
 
 function isRepeatable(tool: AgentTool, args: unknown): boolean {
@@ -123,8 +158,11 @@ export function observeSideEffectBudget(
     return undefined;
   }
   const completed = state.counts.get(toolCall.name) ?? 0;
+  const pending = state.pending.get(toolCall.name) ?? 0;
   const budget = typeof tool.sideEffect === "number" ? tool.sideEffect : DEFAULT_SIDE_EFFECT_BUDGET;
-  if (completed < budget) {
+  // Admitted-but-unfinished calls occupy capacity: a parallel batch prepares
+  // every call before any body completes, so completions alone under-count.
+  if (completed + pending < budget) {
     return undefined;
   }
   return { kind: "stop", toolCallId: toolCall.id, toolName: toolCall.name, completedCount: completed };
