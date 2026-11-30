@@ -41,13 +41,24 @@ import {
 } from "./service-update-authority.js";
 
 const LAUNCH_AGENT_DIR_MODE = 0o755;
-// launchd rejects user LaunchAgent plists without group/other read access on
-// current macOS. Secrets stay in the separate 0600 environment file.
+// A user-owned 0600 plist failed bootstrap on macOS 26.5.2 (#104228).
+// Secrets stay in the separate owner-only environment file.
 const LAUNCH_AGENT_PLIST_MODE = 0o644;
 const LAUNCH_AGENT_PRIVATE_DIR_MODE = 0o700;
 const LAUNCH_AGENT_ENV_FILE_MODE = 0o600;
 const LAUNCH_AGENT_ENV_WRAPPER_MODE = 0o700;
 const LAUNCH_AGENT_ENV_DIR_NAME = "service-env";
+
+/** A preserved restart cannot apply the managed writer's portable plist permissions. */
+export function hasLaunchAgentPlistPermissions(owner: number, mode: number): boolean {
+  const requiredReadBits = LAUNCH_AGENT_PLIST_MODE & 0o444;
+  return (
+    (owner === 0 || owner === process.getuid?.()) &&
+    (mode & requiredReadBits) === requiredReadBits &&
+    (mode & 0o022) === 0
+  );
+}
+
 export function resolveLaunchAgentPlistPathForLabel(
   env: Record<string, string | undefined>,
   label: string,

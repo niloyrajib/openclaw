@@ -1,4 +1,5 @@
 await vi.hoisted(() => import("./launchd-ancestry.test-support.js"));
+import { symlinkSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { expectDefined } from "@openclaw/normalization-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -40,6 +41,7 @@ import {
   parkCurrentLaunchAgentForMaintenance,
   readLaunchAgentRuntime,
   restartLaunchAgent,
+  stageLaunchAgent,
   stopLaunchAgent,
   uninstallLaunchAgent,
 } from "./launchd.js";
@@ -52,15 +54,78 @@ const control = (overrides?: Parameters<typeof launchAgentControlFixture>[1]) =>
   launchAgentControlFixture(ENV, overrides);
 
 const PLIST = resolveLaunchAgentPlistPath(ENV);
+const aliasHome = "/Users/aliased-home";
+const aliasedPlist = resolveLaunchAgentPlistPath({ ...ENV, HOME: aliasHome });
+const globalPlist = "/Library/LaunchAgents/ai.openclaw.gateway.plist";
 it.each([
   ["program = /old/node", ["bootstrap", DOMAIN, PLIST]],
   ["", ["kickstart", "-k", SERVICE_ID]],
 ] as const)("restarts a staged Program when launchctl reports %j", async (program, expected) => {
   setLegacyGatewayLaunchAgentPlist(PLIST, ["<key>Program</key><string>/new/node</string>"]);
-  state.printOutput = [program, "arguments = {", "\tnode", "\tgateway.js", "}"].join("\n");
+  const fields = [`path = ${PLIST}`, program, "arguments = {", "\tnode", "\tgateway.js", "}"];
+  state.printOutput = fields.join("\n");
   await restartLaunchAgent(control({ preserveDefinition: true }));
   expect(state.launchctlCalls).toContainEqual(expected);
 });
+
+it.each([
+  [PLIST, "/new", [], 0o644, ["bootout", "bootstrap"]],
+  [PLIST, "/new", [], 0o664, ["kickstart"]],
+  [aliasedPlist, "/new", [], 0o644, ["bootout", "bootstrap"]],
+  [PLIST, "/new", [], 0o600, ["kickstart"]],
+  [PLIST, "/new", [], 0o666, ["kickstart"]],
+  [globalPlist, "/new", [], 0o644, ["kickstart"]],
+  [PLIST, "~/gateway", ["--verbose"], 0o644, ["kickstart"]],
+] as const)(
+  "restarts the job from %s with staged directory %s, additional arguments %j and mode %i",
+  async (source, workingDirectory, extraArgs, mode, expected) => {
+    const programArguments = ["/usr/bin/node", "/checkout/dist/index.js", "gateway"];
+    const fixture = { ...defaultLaunchAgentFixture(ENV), programArguments };
+    await installLaunchAgent({ ...fixture, workingDirectory: "/old" });
+    if (source === aliasedPlist) {
+      const physical = expectDefined(state.resolveFsPath, "launchd fixture filesystem");
+      symlinkSync(physical(expectDefined(ENV.HOME, "home")), physical(aliasHome), "junction");
+    } else if (source === globalPlist) {
+      state.files.set(source, expectDefined(state.files.get(PLIST), "installed plist"));
+    }
+    state.printOutput = [
+      `path = ${source}`,
+      "state = running",
+      "pid = 4242",
+      "program = /usr/bin/node",
+      "working directory = /old",
+      "arguments = {",
+      ...programArguments.map((arg) => `\t${arg}`),
+      "}",
+    ].join("\n");
+    await stageLaunchAgent({
+      ...fixture,
+      programArguments: [...programArguments, ...extraArgs],
+      workingDirectory,
+    });
+    state.fileModes.set(PLIST, mode);
+    state.launchctlCalls.length = 0;
+
+    const warn = vi.fn();
+    await restartLaunchAgent(control({ preserveDefinition: true, warn }));
+    if (workingDirectory === "~/gateway") {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("WorkingDirectory"));
+    }
+    if (mode === 0o600) {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("0644"));
+      expect(state.fileModes.get(PLIST)).toBe(0o600);
+    }
+    const activation = state.launchctlCalls
+      .filter(
+        ([command, flag]) =>
+          command === "bootout" ||
+          command === "bootstrap" ||
+          (command === "kickstart" && flag === "-k"),
+      )
+      .map(([command]) => command);
+    expect(activation).toEqual(expected);
+  },
+);
 
 it("does not mistake a co-located Gateway port for the node-host port during restart", async () => {
   const env = {

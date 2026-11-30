@@ -18,6 +18,7 @@ function launchdPrint(args = launchdArgs, ...environment: string[]) {
     status: 0,
     stdout: [
       `gui/${uid}/ai.openclaw.gateway = {`,
+      "\tpath = /Users/test/Library/LaunchAgents/ai.openclaw.gateway.plist",
       `\tprogram = ${args[0]}`,
       "\targuments = {",
       ...args.map((arg) => `\t\t${arg}`),
@@ -118,16 +119,21 @@ it.each(["matching", "staged arguments", "staged inline environment", "duplicate
   "uses the %s launchd definition for a Gateway's own restart",
   (definition) => {
     mockProcessPlatform("darwin");
-    const notes = '{\n\t"group": {\n\t\t"enabled": true\n\t}\n\n}\n';
-    const mapping = "mapping = {\n\t\tCOLOR => blue\n}";
+    const notes =
+      '{\n\t"group": {\n\t\t"enabled": true\n\t}\n\tworking directory = /from-notes\n}\n';
+    const mapping = "mapping = {\n\t\tNOTES => literal text\n}";
     withEnv(
       { VITEST: undefined, NODE_ENV: undefined, HOME: "/Users/test", OPENCLAW_PROFILE: "default" },
       () => {
         spawnSyncMock.mockImplementation((command: string, args: string[]) => {
+          if (command === "/usr/bin/stat") {
+            return { status: 0, stdout: "0 644\n" };
+          }
           if (command === "/usr/bin/plutil") {
             return {
               status: 0,
               stdout: JSON.stringify({
+                Label: "ai.openclaw.gateway",
                 ProgramArguments: launchdArgs,
                 EnvironmentVariables: {
                   NOTES: notes,
@@ -143,9 +149,9 @@ it.each(["matching", "staged arguments", "staged inline environment", "duplicate
               definition === "staged arguments"
                 ? ["/usr/bin/node", "/checkout/dist/index.js", "gateway"]
                 : launchdArgs,
+              `\t\tNOTES => ${notes}`,
               "\t\tOPENCLAW_GATEWAY_PORT => 18881",
               ...(definition === "duplicate key" ? ["\t\tOPENCLAW_GATEWAY_PORT => 18881"] : []),
-              `\t\tNOTES => ${notes}`,
               `\t\tMAPPING => ${mapping}`,
             );
           }

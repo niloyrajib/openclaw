@@ -449,7 +449,7 @@ export async function restartLaunchAgent(
         stdout,
         warn,
       }))) ||
-    launchAgentNeedsReloadSync(serviceEnv, params.deadline?.remainingMs());
+    launchAgentNeedsReloadSync(serviceEnv, params.deadline, warn);
   assertCurrent?.();
   // Restart requests issued from inside the managed gateway process tree need a
   // detached handoff. A direct `kickstart -k` would terminate the caller before

@@ -513,13 +513,14 @@ describe("launchd install", () => {
     },
   );
 
-  it.each(["matching", "staged", "staged demand-only"] as const)(
+  it.each(["matching", "staged", "staged demand-only", "staged without source"] as const)(
     "uses the %s command on the next restart",
     async (definition) => {
       const programArguments = ["/usr/bin/node", "/checkout/dist/index.js", "gateway"];
       const args = { ...defaultLaunchAgentFixture(ENV), programArguments };
       await installLaunchAgent(args);
       state.printOutput = [
+        ...(definition === "staged without source" ? [] : [`path = ${PLIST}`]),
         "state = running",
         "pid = 4242",
         "program = /usr/bin/node",
@@ -530,11 +531,7 @@ describe("launchd install", () => {
       if (definition !== "matching") {
         await stageLaunchAgent({
           ...args,
-          programArguments: [
-            "/usr/bin/node",
-            "/state/git-install/openclaw-launcher.mjs",
-            "gateway",
-          ],
+          programArguments: programArguments.with(1, "/state/git-install/openclaw-launcher.mjs"),
         });
       }
       state.bootstrapStartsService = definition !== "staged demand-only";
@@ -548,7 +545,7 @@ describe("launchd install", () => {
       expect(state.serviceRunning).toBe(true);
 
       const commands = launchctlCommandNames();
-      if (definition !== "matching") {
+      if (definition === "staged" || definition === "staged demand-only") {
         expect(commands).toContain("bootout");
         expect(commands).toContain("bootstrap");
         expect(state.launchctlCalls).not.toContainEqual(["kickstart", "-k", SERVICE_ID]);
