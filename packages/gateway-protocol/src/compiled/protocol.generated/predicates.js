@@ -1824,7 +1824,7 @@ var External = [
     /(^source$|^name$)/u,
     /(^name$|^description$|^location$)/u,
     /(^id$|^execution$|^replay$|^plugin$|^timeout$|^definition$)/u,
-    /(^pluginId$|^optional$|^replaySafe$|^sideEffecting$|^mcp$)/u,
+    /(^pluginId$|^optional$|^replaySafe$|^sideEffecting$|^sideEffectBudget$|^mcp$)/u,
     /(^serverName$|^safeServerName$|^toolName$|^operation$|^node$)/u,
     /(^id$|^displayName$)/u,
     /(^minimumMs$|^argument$|^defaultSeconds$|^paddingMs$)/u,
@@ -22832,8 +22832,8 @@ var External = [
     check_3420(value.execution) &&
     (value.replay === void 0 || !("replay" in value) || check_331(value.replay)) &&
     (value.plugin === void 0 || !("plugin" in value) || check_3421(value.plugin)) &&
-    (value.timeout === void 0 || !("timeout" in value) || check_3425(value.timeout)) &&
-    check_3426(value.definition),
+    (value.timeout === void 0 || !("timeout" in value) || check_3427(value.timeout)) &&
+    check_3428(value.definition),
   check_3420 = (value) => value === "placement" || value === "gateway",
   check_3421 = (value) =>
     typeof value == "object" &&
@@ -22850,8 +22850,15 @@ var External = [
     (value.sideEffecting === void 0 ||
       !("sideEffecting" in value) ||
       check_64(value.sideEffecting)) &&
-    (value.mcp === void 0 || !("mcp" in value) || check_3422(value.mcp)),
-  check_3422 = (value) =>
+    (value.sideEffectBudget === void 0 ||
+      !("sideEffectBudget" in value) ||
+      check_3422(value.sideEffectBudget)) &&
+    (value.mcp === void 0 || !("mcp" in value) || check_3424(value.mcp)),
+  check_3422 = (value) => check_396(value) || check_3423(value),
+  check_3423 = (value) =>
+    Number.isInteger(value) &&
+    (!(Number.isFinite(value) || typeof value == "bigint") || (value >= 1 && value <= 64)),
+  check_3424 = (value) =>
     typeof value == "object" &&
     value !== null &&
     !Array.isArray(value) &&
@@ -22865,15 +22872,15 @@ var External = [
     check_13(value.serverName) &&
     check_13(value.safeServerName) &&
     check_13(value.toolName) &&
-    check_3423(value.operation) &&
-    (value.node === void 0 || !("node" in value) || check_3424(value.node)),
-  check_3423 = (value) =>
+    check_3425(value.operation) &&
+    (value.node === void 0 || !("node" in value) || check_3426(value.node)),
+  check_3425 = (value) =>
     value === "tool" ||
     value === "resources_list" ||
     value === "resources_read" ||
     value === "prompts_list" ||
     value === "prompts_get",
-  check_3424 = (value) =>
+  check_3426 = (value) =>
     typeof value == "object" &&
     value !== null &&
     !Array.isArray(value) &&
@@ -22883,7 +22890,7 @@ var External = [
     ) &&
     check_292(value.id) &&
     (value.displayName === void 0 || !("displayName" in value) || check_277(value.displayName)),
-  check_3425 = (value) =>
+  check_3427 = (value) =>
     typeof value == "object" &&
     value !== null &&
     !Array.isArray(value) &&
@@ -22896,7 +22903,7 @@ var External = [
       !("defaultSeconds" in value) ||
       check_648(value.defaultSeconds)) &&
     (value.paddingMs === void 0 || !("paddingMs" in value) || check_431(value.paddingMs)),
-  check_3426 = (value) =>
+  check_3428 = (value) =>
     typeof value == "object" &&
     value !== null &&
     !Array.isArray(value) &&
@@ -22919,21 +22926,17 @@ var External = [
       check_331(value.hideFromChannelProgress)) &&
     (value.resultContentSource === void 0 ||
       !("resultContentSource" in value) ||
-      check_3427(value.resultContentSource)) &&
+      check_3429(value.resultContentSource)) &&
     (value.executionMode === void 0 ||
       !("executionMode" in value) ||
       check_2775(value.executionMode)) &&
-    (value.catalogMode === void 0 || !("catalogMode" in value) || check_3428(value.catalogMode)) &&
-    (value.async === void 0 || !("async" in value) || check_3429(value.async)) &&
-    (value.sideEffect === void 0 || !("sideEffect" in value) || check_3430(value.sideEffect)) &&
+    (value.catalogMode === void 0 || !("catalogMode" in value) || check_3430(value.catalogMode)) &&
+    (value.async === void 0 || !("async" in value) || check_3431(value.async)) &&
+    (value.sideEffect === void 0 || !("sideEffect" in value) || check_3422(value.sideEffect)) &&
     (value.repeatable === void 0 || !("repeatable" in value) || check_3432(value.repeatable)),
-  check_3427 = (value) => typeof value == "string" && value === "network",
-  check_3428 = (value) => typeof value == "string" && value === "direct-only",
-  check_3429 = (value) => typeof value == "boolean" && value === !1,
-  check_3430 = (value) => check_396(value) || check_3431(value),
-  check_3431 = (value) =>
-    Number.isInteger(value) &&
-    (!(Number.isFinite(value) || typeof value == "bigint") || (value >= 1 && value <= 64)),
+  check_3429 = (value) => typeof value == "string" && value === "network",
+  check_3430 = (value) => typeof value == "string" && value === "direct-only",
+  check_3431 = (value) => typeof value == "boolean" && value === !1,
   check_3432 = (value) => check_396(value) || check_3433(value),
   check_3433 = (value) =>
     typeof value == "object" &&

@@ -12,6 +12,7 @@ import {
   SecretSurfaceUnavailableError,
   setActiveDegradedSecretOwners,
 } from "../secrets/runtime-degraded-state.js";
+import { setPluginToolMeta } from "../plugins/tool-metadata.js";
 import { copyAgentToolMetadata } from "./agent-tool-metadata.js";
 import { createSideEffectBudgetState } from "../../packages/agent-core/src/tool-repeat-guard.js";
 import { wrapToolWithBeforeToolCallHook } from "./agent-tools.before-tool-call.js";
@@ -720,6 +721,71 @@ describe("Tool Search catalog side-effect budget", () => {
     // Without shared state (undefined budget) dispatch stays unrestricted.
     const unmanaged = createRuntime([deliver]);
     await expect(unmanaged.runtime.call("deliver_mail", { dest: "c" })).resolves.toBeDefined();
+  });
+
+  it("enrolls catalog budgets only via sideEffectBudget, not sideEffecting ownership", async () => {
+    const storeTool: AnyAgentTool = {
+      name: "memory_store",
+      label: "memory_store",
+      description: "Store a fact",
+      parameters: Type.Object({ text: Type.String() }),
+      execute: vi.fn(async ({ text }: { text: string }) => ({
+        content: [{ type: "text", text: `stored ${text}` }],
+        details: { ok: true },
+      })),
+    };
+    // Durable-mutation ownership (PR #120989) must NOT cap repeat stores.
+    setPluginToolMeta(storeTool as never, {
+      pluginId: "memory-lancedb",
+      optional: false,
+      sideEffecting: true,
+    });
+    const budgetState = createSideEffectBudgetState();
+    const catalogRef = createToolSearchCatalogRef();
+    registerHeadlessToolSearchCatalog({ catalogRef, tools: [storeTool] });
+    const config = { tools: { toolSearch: { enabled: true, mode: "tools" } } } as never;
+    const runtime = new ToolSearchRuntime(
+      { catalogRef, sideEffectBudgetState: budgetState },
+      resolveToolSearchConfig(config),
+      { validateInput: true },
+    );
+    await expect(runtime.call("memory_store", { text: "a" })).resolves.toMatchObject({
+      result: { details: { ok: true } },
+    });
+    await expect(runtime.call("memory_store", { text: "b" })).resolves.toMatchObject({
+      result: { details: { ok: true } },
+    });
+    expect(budgetState.counts.size).toBe(0);
+
+    // Explicit budget enrollment still caps the same dispatch path.
+    const capped: AnyAgentTool = {
+      name: "deliver_mail",
+      label: "deliver_mail",
+      description: "Send a message",
+      parameters: Type.Object({ dest: Type.String() }),
+      execute: vi.fn(async ({ dest }: { dest: string }) => ({
+        content: [{ type: "text", text: `sent ${dest}` }],
+        details: { ok: true },
+      })),
+    };
+    setPluginToolMeta(capped as never, {
+      pluginId: "mail-plugin",
+      optional: false,
+      sideEffectBudget: true,
+    });
+    const cappedCatalog = createToolSearchCatalogRef();
+    registerHeadlessToolSearchCatalog({ catalogRef: cappedCatalog, tools: [capped] });
+    const cappedRuntime = new ToolSearchRuntime(
+      { catalogRef: cappedCatalog, sideEffectBudgetState: budgetState },
+      resolveToolSearchConfig(config),
+      { validateInput: true },
+    );
+    await expect(cappedRuntime.call("deliver_mail", { dest: "a" })).resolves.toMatchObject({
+      result: { details: { ok: true } },
+    });
+    await expect(cappedRuntime.call("deliver_mail", { dest: "b" })).resolves.toMatchObject({
+      result: { details: { status: "blocked", deniedReason: "side_effect_budget" } },
+    });
   });
 
   it("does not spend the budget when the dispatched tool reports failure", async () => {

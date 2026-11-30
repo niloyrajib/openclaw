@@ -75,6 +75,10 @@ export const WorkerToolSurfaceSchema = closedObject({
           optional: Type.Boolean(),
           replaySafe: Type.Optional(Type.Boolean()),
           sideEffecting: Type.Optional(Type.Boolean()),
+          // Completed-effect budget opt-in (manifest `sideEffectBudget`).
+          sideEffectBudget: Type.Optional(
+            Type.Union([Type.Literal(true), Type.Integer({ minimum: 1, maximum: 64 })]),
+          ),
           mcp: Type.Optional(
             closedObject({
               serverName: Type.String(),

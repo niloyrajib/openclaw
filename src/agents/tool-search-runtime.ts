@@ -396,9 +396,11 @@ export class ToolSearchRuntime {
   };
 
   /**
-   * The catalog-side stand-in for the agent loop's `AgentTool`. Plugin tools opt
-   * in through manifest metadata (`sideEffecting` ⇒ budget 1); core catalog
-   * tools carry their numeric or boolean declaration directly.
+   * The catalog-side stand-in for the agent loop's `AgentTool`. Plugin tools
+   * opt in through manifest metadata (`sideEffectBudget`); core catalog tools
+   * carry their numeric or boolean declaration directly. `sideEffecting` is
+   * deliberately NOT budget enrollment: it declares durable-mutation ownership
+   * (PR #120989) and must not cap legitimate repeat invocations.
    */
   /** Catalog dispatches currently executing; a second dispatch of the same
    * side-effecting target must not run concurrently with an accepted one. */
@@ -412,8 +414,11 @@ export class ToolSearchRuntime {
   ): { sideEffect: true | number } | undefined => {
     if (entry.source === "openclaw") {
       const pluginMeta = getPluginToolMeta(entry.tool as Parameters<typeof getPluginToolMeta>[0]);
-      if (pluginMeta?.sideEffecting) {
+      if (pluginMeta?.sideEffectBudget === true) {
         return { sideEffect: true };
+      }
+      if (typeof pluginMeta?.sideEffectBudget === "number" && pluginMeta.sideEffectBudget >= 1) {
+        return { sideEffect: Math.floor(pluginMeta.sideEffectBudget) };
       }
     }
     if (
