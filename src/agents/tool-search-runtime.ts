@@ -3,6 +3,8 @@ import { readStringValue } from "@openclaw/normalization-core/string-coerce";
 import {
   createSideEffectBudgetState,
   createSideEffectBudgetStopResult,
+  releaseSideEffectReservation,
+  reserveSideEffectBudget,
   observeSideEffectBudget,
   observeSideEffectCompletion,
   type SideEffectVerdict,
@@ -505,11 +507,10 @@ export class ToolSearchRuntime {
     // With a shared budget map, occupancy lives there so the agent loop and
     // catalog dispatch see each other's admitted-but-unfinished calls; the
     // runtime-local map only backs headless/code-mode callers with no state.
-    const localPending = this.sideEffectPendingExecutions.get(entry.name) ?? 0;
     // When a shared map exists it is the single occupancy authority for both
     // consumers; adding the runtime-local mirror would double-count this same
     // catalog's own admitted calls. The local map only backs headless callers.
-    const pendingExecutions = budgetState ? (budgetState.pending.get(entry.name) ?? 0) : localPending;
+    const pendingExecutions = budgetState ? (budgetState.pending.get(entry.name) ?? 0) : this.sideEffectPendingExecutions.get(entry.name) ?? 0;
     if (budgetTool && (budgetState || inFlightForTarget || pendingExecutions > 0)) {
       const budgetCap = typeof budgetTool.sideEffect === "number" ? budgetTool.sideEffect : 1;
       const completedNow = budgetState?.counts.get(entry.name) ?? 0;
@@ -560,7 +561,12 @@ export class ToolSearchRuntime {
       this.sideEffectInFlight.add(entry.name);
       const pending = (this.sideEffectPendingExecutions.get(entry.name) ?? 0) + 1;
       this.sideEffectPendingExecutions.set(entry.name, pending);
-      budgetState?.pending.set(entry.name, (budgetState.pending.get(entry.name) ?? 0) + 1);
+      // Also reserve on the shared map so the agent loop and any other consumer
+      // sees this dispatch's occupancy directly (worker shared budget state
+      // finding); headless callers rely on the local mirror alone.
+      if (budgetState) {
+        reserveSideEffectBudget(budgetState, entry.name, budgetTool as never);
+      }
     }
     // The pending reservation admitted above only covers catalog execution. If
     // schema validation now rejects this dispatch, nothing will run, so release
@@ -578,13 +584,15 @@ export class ToolSearchRuntime {
       } else {
         this.sideEffectPendingExecutions.set(entry.name, remaining);
       }
-      if (budgetState) {
-        const sharedRemaining = (budgetState.pending.get(entry.name) ?? 1) - 1;
-        if (sharedRemaining <= 0) {
-          budgetState.pending.delete(entry.name);
-        } else {
-          budgetState.pending.set(entry.name, sharedRemaining);
-        }
+      // This runs only for admissions that never executed (schema/input refusal):
+      // free the shared reservation immediately so a corrected retry isn't
+      // refused by occupancy nothing will ever release. Executed dispatches
+      // keep their reservation until settle, where observeSideEffectCompletion
+      // converts or releases it — releasing early here would double-count a
+      // concurrent same-target dispatch against only its own pending unit.
+      // sideEffectInFlight stays owned by the finally clause (end-of-call).
+      if (budgetState && budgetTool) {
+        releaseSideEffectReservation(budgetState, entry.name);
       }
     };
     bindJoinedCollectorInvocation(entry.tool, toolCallId);
@@ -706,6 +714,8 @@ export class ToolSearchRuntime {
         // tool-call-outcome.ts: declared failures keep legitimate retries free.
         // Execution has settled: release the pending-execution slot before the
         // completion spend so declared failures never count toward the cap.
+        // Settle: convert the held shared reservation — pending released on both
+        // mirrors, then one completion unit spent on success only.
         releaseReservedSlot();
         if (budgetState && budgetTool) {
           observeSideEffectCompletion(
@@ -732,6 +742,10 @@ export class ToolSearchRuntime {
       } finally {
         if (budgetTool) {
           this.sideEffectInFlight.delete(entry.name);
+          // An executing tool that threw must still settle its reservation:
+          // releasing without a completion spend keeps the budget free for a
+          // legitimate retry; never strand pending occupancy (#204076 review).
+          releaseReservedSlot();
         }
         if (networkInvocation && --networkInvocation.active === 0 && !networkInvocation.observed) {
           this.networkInvocations.delete(parentToolCallId);

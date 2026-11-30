@@ -86,7 +86,14 @@ export function reserveSideEffectBudget(
   if (!tool || (tool.sideEffect !== true && typeof tool.sideEffect !== "number")) {
     return undefined;
   }
+  const budget = typeof tool.sideEffect === "number" ? tool.sideEffect : DEFAULT_SIDE_EFFECT_BUDGET;
   const occupied = (state.counts.get(toolName) ?? 0) + (state.pending.get(toolName) ?? 0);
+  // Admission itself refuses once completed + pending occupancy meets the
+  // declared cap: a parallel batch prepares every call before any body
+  // completes, so only an admission-time refusal caps the blast radius.
+  if (occupied >= budget) {
+    return undefined;
+  }
   state.pending.set(toolName, (state.pending.get(toolName) ?? 0) + 1);
   return occupied + 1;
 }
