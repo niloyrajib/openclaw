@@ -578,20 +578,23 @@ export class ToolSearchRuntime {
         return;
       }
       reservedSlot = false;
-      const remaining = (this.sideEffectPendingExecutions.get(entry.name) ?? 1) - 1;
-      if (remaining <= 0) {
-        this.sideEffectPendingExecutions.delete(entry.name);
-      } else {
-        this.sideEffectPendingExecutions.set(entry.name, remaining);
-      }
-      // This runs only for admissions that never executed (schema/input refusal):
-      // free the shared reservation immediately so a corrected retry isn't
-      // refused by occupancy nothing will ever release. Executed dispatches
-      // keep their reservation until settle, where observeSideEffectCompletion
-      // converts or releases it — releasing early here would double-count a
-      // concurrent same-target dispatch against only its own pending unit.
-      // sideEffectInFlight stays owned by the finally clause (end-of-call).
-      if (budgetState && budgetTool) {
+      const decrementPending = (map: Map<string, number>) => {
+        const remaining = (map.get(entry.name) ?? 1) - 1;
+        if (remaining <= 0) {
+          map.delete(entry.name);
+        } else {
+          map.set(entry.name, remaining);
+        }
+      };
+      decrementPending(this.sideEffectPendingExecutions);
+      // Deliberately does NOT touch sideEffectInFlight: that Set models "a
+      // dispatch is executing or its result is landing", which the finally
+      // clause owns and clears at true end-of-call. Clearing it here — on a
+      // schema/input refusal that never executed — would open an in-flight
+      // window for a concurrent same-target dispatch (reservation-cleanup
+      // finding). The reservation primitive frees shared pending exactly once,
+      // idempotently with the settle path's conversion.
+      if (budgetState) {
         releaseSideEffectReservation(budgetState, entry.name);
       }
     };
