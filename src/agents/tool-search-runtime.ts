@@ -506,24 +506,40 @@ export class ToolSearchRuntime {
     if (budgetTool && (budgetState || inFlightForTarget || pendingExecutions > 0)) {
       const budgetCap = typeof budgetTool.sideEffect === "number" ? budgetTool.sideEffect : 1;
       const completedNow = budgetState?.counts.get(entry.name) ?? 0;
-      let verdict: SideEffectVerdict | undefined = inFlightForTarget
-        ? {
-            kind: "stop",
-            toolCallId,
-            toolName: entry.name,
-            completedCount: Math.max(completedNow + pendingExecutions, 1),
-          }
-        : observeSideEffectBudget(
-            budgetState ?? EMPTY_BUDGET_STATE,
-            { id: toolCallId, name: entry.name } as never,
-            budgetTool as never,
-          );
-      // Executed-but-unfinished dispatches count against the cap so two calls
-      // admitted in one batch cannot both execute a side-effecting target.
-      if (!verdict && completedNow + pendingExecutions >= budgetCap) {
-        verdict = { kind: "stop", toolCallId, toolName: entry.name, completedCount: completedNow + pendingExecutions };
+      // Occupancy is completed + pending against the declared cap. A numeric
+      // capacity above 1 must admit a concurrent second dispatch while below
+      // that cap; unconditional in-flight refusal would silently downgrade
+      // `sideEffect: n` to one-at-a-time (P2). In-process occupancy is only
+      // trusted when no shared state exists; with a shared map, completion
+      // counts plus this batch's pending reservations own the accounting.
+      const occupancy = completedNow + pendingExecutions;
+      let verdict: SideEffectVerdict | undefined = observeSideEffectBudget(
+        budgetState ?? EMPTY_BUDGET_STATE,
+        { id: toolCallId, name: entry.name } as never,
+        budgetTool as never,
+      );
+      if (!verdict && occupancy >= budgetCap) {
+        verdict = {
+          kind: "stop",
+          toolCallId,
+          toolName: entry.name,
+          completedCount: Math.max(occupancy, 1),
+        };
       }
       if (verdict) {
+        // Propagate the nested refusal's terminal outcome to the outer batch:
+        // formatToolSearchControlResult derives termination from
+        // terminalTargetBatchByParent, and without this the dispatcher tool
+        // loses the terminate flag and the model can keep re-requesting the
+        // refused call with altered arguments.
+        if (options?.parentToolCallId) {
+          this.terminalTargetBatchByParent.set(
+            options.parentToolCallId,
+            // Same fold rule as the accepted-result path: once any target in
+            // the parent batch is non-terminal, the batch is non-terminal.
+            this.terminalTargetBatchByParent.get(options.parentToolCallId) !== false,
+          );
+        }
         return {
           tool: compactToolSearchCatalogEntry(entry),
           result: createSideEffectBudgetStopResult(verdict),
@@ -538,8 +554,30 @@ export class ToolSearchRuntime {
       const pending = (this.sideEffectPendingExecutions.get(entry.name) ?? 0) + 1;
       this.sideEffectPendingExecutions.set(entry.name, pending);
     }
+    // The pending reservation admitted above only covers catalog execution. If
+    // schema validation now rejects this dispatch, nothing will run, so release
+    // the slot immediately instead of holding it until the finally clause — a
+    // held slot would refuse a corrected retry that has no completed effect.
+    let reservedSlot = true;
+    const releaseReservedSlot = () => {
+      if (!reservedSlot || !budgetTool) {
+        return;
+      }
+      reservedSlot = false;
+      const remaining = (this.sideEffectPendingExecutions.get(entry.name) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sideEffectPendingExecutions.delete(entry.name);
+      } else {
+        this.sideEffectPendingExecutions.set(entry.name, remaining);
+      }
+    };
     bindJoinedCollectorInvocation(entry.tool, toolCallId);
-    await assertCatalogOutputSchemaIsValid(entry);
+    try {
+      await assertCatalogOutputSchemaIsValid(entry);
+    } catch (error) {
+      releaseReservedSlot();
+      throw error;
+    }
     const outputVariants =
       entry.source === "openclaw" ? readToolOutputSchemaVariants(entry.outputSchema) : undefined;
     const callerOutputSelection = outputVariants
@@ -652,12 +690,7 @@ export class ToolSearchRuntime {
         // tool-call-outcome.ts: declared failures keep legitimate retries free.
         // Execution has settled: release the pending-execution slot before the
         // completion spend so declared failures never count toward the cap.
-        const pending = (this.sideEffectPendingExecutions.get(entry.name) ?? 1) - 1;
-        if (pending <= 0) {
-          this.sideEffectPendingExecutions.delete(entry.name);
-        } else {
-          this.sideEffectPendingExecutions.set(entry.name, pending);
-        }
+        releaseReservedSlot();
         if (budgetState && budgetTool) {
           observeSideEffectCompletion(
             budgetState,
@@ -726,13 +759,9 @@ export class ToolSearchRuntime {
         this.sideEffectInFlight.delete(entry.name);
         if (executedInput === undefined) {
           // Execution never started (validation rejected the call): release the
-          // provisional pending-execution slot claimed at admission.
-          const remaining = (this.sideEffectPendingExecutions.get(entry.name) ?? 1) - 1;
-          if (remaining <= 0) {
-            this.sideEffectPendingExecutions.delete(entry.name);
-          } else {
-            this.sideEffectPendingExecutions.set(entry.name, remaining);
-          }
+          // provisional pending-execution slot claimed at admission. Idempotent
+          // via reservedSlot so a validation error path cannot double-release.
+          releaseReservedSlot();
         }
       }
       // Nested executors can reject after raw success; only outer acceptance owns the summary.

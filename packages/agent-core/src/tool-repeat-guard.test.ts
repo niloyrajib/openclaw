@@ -7,7 +7,9 @@ import {
   TOOL_REPEAT_LIMIT_CODE,
   TOOL_REPEAT_NOTE_AT,
   TOOL_REPEAT_STOP_AT,
+  createSideEffectBudgetState,
   createToolRepeatState,
+  observeSideEffectCompletion,
   observeToolRepeat,
   type ToolRepeatVerdict,
 } from "./tool-repeat-guard.js";
@@ -290,6 +292,24 @@ describe("completed-effect budget (side_effect_budget)", () => {
     ]);
     await agent.prompt("start");
     expect(executed).toHaveLength(2);
+  });
+
+  it("keeps declared exitCode and timeout failures from spending the budget", () => {
+    const state = createSideEffectBudgetState();
+    const tool = { name: "run_pipeline", sideEffect: true } as never;
+    // Declared failure fields with a clean transport flag must not charge.
+    observeSideEffectCompletion(state, "run_pipeline", tool, { details: { exitCode: 1 } }, false);
+    observeSideEffectCompletion(state, "run_pipeline", tool, { details: { timedOut: true } }, false);
+    expect(state.counts.size).toBe(0);
+    // A zero exit with ok status is a real completion and does charge.
+    observeSideEffectCompletion(
+      state,
+      "run_pipeline",
+      tool,
+      { details: { exitCode: 0, ok: true } },
+      false,
+    );
+    expect(state.counts.get("run_pipeline")).toBe(1);
   });
 
   it("leaves tools without the sideEffect declaration unaffected by the budget", async () => {

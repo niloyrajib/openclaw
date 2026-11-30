@@ -162,6 +162,15 @@ function declaresFailure(result: { details?: unknown }): boolean {
   if (record.ok === false) {
     return true;
   }
+  // Declared process failures are definitive non-deliveries even when the
+  // transport flag stayed clean: a non-zero exit or a timeout ran without
+  // completing, so the budget must stay free for a legitimate retry.
+  if (typeof record.exitCode === "number" && record.exitCode !== 0) {
+    return true;
+  }
+  if (record.timedOut === true || record.cancelled === true) {
+    return true;
+  }
   // `cancelled` is a definitive terminal failure: the action ran and did not
   // deliver, so it must spend budget considerations as a non-success. Interim
   // checkpoint statuses (needs_approval/needs_input) are neither success nor

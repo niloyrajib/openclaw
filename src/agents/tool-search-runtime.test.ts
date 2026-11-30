@@ -679,6 +679,55 @@ describe("Tool Search catalog side-effect budget", () => {
     expect(executed).toBe(1);
   });
 
+  it("admits concurrent catalog dispatches up to a numeric capacity of two", async () => {
+    let executed = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const send: AnyAgentTool = {
+      name: "batch_send",
+      label: "batch_send",
+      description: "Send with numeric capacity two",
+      parameters: Type.Object({ dest: Type.String() }),
+      sideEffect: 2,
+      execute: vi.fn(async ({ dest }: { dest: string }) => {
+        executed += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (executed === 1) {
+          await gate;
+        }
+        inFlight -= 1;
+        return { content: [{ type: "text", text: `sent ${dest}` }], details: { ok: true } };
+      }),
+    };
+    const budgetState = createSideEffectBudgetState();
+    const catalogRef = createToolSearchCatalogRef();
+    registerHeadlessToolSearchCatalog({ catalogRef, tools: [send] });
+    const config = { tools: { toolSearch: { enabled: true, mode: "tools" } } } as never;
+    const runtime = new ToolSearchRuntime(
+      { catalogRef, sideEffectBudgetState: budgetState },
+      resolveToolSearchConfig(config),
+      { validateInput: true },
+    );
+
+    const first = runtime.call("batch_send", { dest: "a" });
+    await vi.waitFor(() => expect(executed).toBe(1));
+    // Capacity two: the second concurrent dispatch is admitted, not refused.
+    const second = await runtime.call("batch_send", { dest: "b" });
+    expect(second).toMatchObject({ result: { details: { ok: true } } });
+    releaseFirst();
+    await first;
+    expect(executed).toBe(2);
+    // The third dispatch is refused once both completions land.
+    await expect(runtime.call("batch_send", { dest: "c" })).resolves.toMatchObject({
+      result: { details: { status: "blocked", deniedReason: "side_effect_budget" } },
+    });
+  });
+
   it("charges the resolved target tool and blocks a second dispatch against shared state", async () => {
     let executed = 0;
     const deliver: AnyAgentTool = {
@@ -786,6 +835,39 @@ describe("Tool Search catalog side-effect budget", () => {
     await expect(cappedRuntime.call("deliver_mail", { dest: "b" })).resolves.toMatchObject({
       result: { details: { status: "blocked", deniedReason: "side_effect_budget" } },
     });
+  });
+
+  it("keeps a validation-rejected dispatch from holding the slot against its own retry", async () => {
+    let executed = 0;
+    const deliver: AnyAgentTool = {
+      name: "deliver_mail",
+      label: "deliver_mail",
+      description: "Send a message",
+      parameters: Type.Object({ dest: Type.String() }),
+      sideEffect: true,
+      execute: vi.fn(async ({ dest }: { dest: string }) => {
+        executed += 1;
+        return { content: [{ type: "text", text: `sent ${dest}` }], details: { ok: true } };
+      }),
+    };
+    const budgetState = createSideEffectBudgetState();
+    const catalogRef = createToolSearchCatalogRef();
+    registerHeadlessToolSearchCatalog({ catalogRef, tools: [deliver] });
+    const config = { tools: { toolSearch: { enabled: true, mode: "tools" } } } as never;
+    const runtime = new ToolSearchRuntime(
+      { catalogRef, sideEffectBudgetState: budgetState },
+      resolveToolSearchConfig(config),
+      { validateInput: true },
+    );
+
+    // Input validation rejects before execution: nothing runs and no charge lands.
+    await expect(runtime.call("deliver_mail", {} as never)).rejects.toBeDefined();
+    expect(executed).toBe(0);
+    // The corrected retry must still be admitted — the rejected call released its slot.
+    await expect(runtime.call("deliver_mail", { dest: "a" })).resolves.toMatchObject({
+      result: { details: { ok: true } },
+    });
+    expect(executed).toBe(1);
   });
 
   it("does not spend the budget when the dispatched tool reports failure", async () => {
