@@ -21,6 +21,7 @@ import {
   observeSideEffectCompletion,
   type SideEffectBudgetState,
   type ToolRepeatVerdict,
+  releaseSideEffectReservation,
 } from "./tool-repeat-guard.js";
 import type {
   AgentContext,
@@ -40,6 +41,8 @@ type ToolOutcomeContext = {
   signal: AbortSignal | undefined;
   repeatNotes?: readonly ToolRepeatVerdict[];
   sideEffectBudgetState?: SideEffectBudgetState;
+  /** Calls admitted with a pending capacity reservation still outstanding. */
+  sideEffectReserved?: Set<AgentToolCall>;
   resolved?: Map<AgentToolCall, ResolvedToolCallOutcome>;
 };
 
@@ -202,6 +205,13 @@ export async function finalizeToolCallOutcome(
         isError: true,
       };
     }
+  }
+  // Convert any outstanding admission reservation into settled accounting:
+  // the pending unit is always released, and a successful execution below
+  // additionally spends one completed-effect unit. Failures release without
+  // charging so a corrected retry stays within capacity (#204076 P1).
+  if (batch.sideEffectReserved?.delete(finalized.toolCall) && batch.sideEffectBudgetState) {
+    releaseSideEffectReservation(batch.sideEffectBudgetState, finalized.toolCall.name);
   }
   if (batch.sideEffectBudgetState && finalized.executionStarted) {
     const cached = batch.resolved?.get(finalized.toolCall);

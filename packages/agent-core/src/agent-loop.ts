@@ -65,6 +65,8 @@ import {
   createToolRepeatStopResult,
   formatToolRepeatStopMessage,
   observeSideEffectBudget,
+  releaseSideEffectReservation,
+  reserveSideEffectBudget,
   observeToolRepeat,
   resetSideEffectBudgetState,
   resetToolRepeatState,
@@ -615,6 +617,8 @@ export type ToolBatchContext = {
   resolved: Map<AgentToolCall, ResolvedToolCallOutcome>;
   repeatNotes?: ToolRepeatVerdict[];
   sideEffectBudgetState?: SideEffectBudgetState;
+  /** Calls admitted with a pending capacity reservation still outstanding. */
+  sideEffectReserved?: Set<AgentToolCall>;
   onParallelStarted?: () => void;
   onTerminalLoop?: () => void;
   hasUnobservedAsyncToolResults: boolean;
@@ -713,6 +717,9 @@ async function executeToolCallGroups(
       if (steeringMessages.length > 0) {
         for (const entry of entries) {
           if ("kind" in entry) {
+            // The body never runs after disposal; free its capacity now so a
+            // later retry of the same tool is not refused on stale occupancy.
+            releaseAdmittedReservation(batch, entry.toolCall);
             entry.execution.dispose();
           }
         }
@@ -725,6 +732,10 @@ async function executeToolCallGroups(
         // A sequential admission failure retains preparation until its synthetic
         // transcript commits; parallel and steering skips release before outcome hooks.
         if (!sequential) {
+          // Same as above: disposed before launch → free the reservation.
+          // Entries that DO run release through finalizeExecutedToolCall on
+          // settle; unstarted completions never charged beyond this point.
+          releaseAdmittedReservation(batch, entry.toolCall);
           entry.execution.dispose();
         }
         ordered[index] = await completeUnstartedToolCall(batch, entry.toolCall, {
@@ -844,6 +855,14 @@ function budgetStopVerdictForToolCall(
 
 type ValidatedToolCallOutcome = PreparedToolCall | ImmediateToolCallOutcome;
 
+/** Free an outstanding side-effect capacity reservation for a call that will
+ * never settle through the outcome path (steered away or disposed unstarted). */
+function releaseAdmittedReservation(batch: ToolBatchContext, toolCall: AgentToolCall): void {
+  if (batch.sideEffectReserved?.delete(toolCall) && batch.sideEffectBudgetState) {
+    releaseSideEffectReservation(batch.sideEffectBudgetState, toolCall.name);
+  }
+}
+
 async function prepareToolCallEntry(
   batch: ToolBatchContext,
   toolCall: AgentToolCall,
@@ -874,6 +893,14 @@ async function prepareToolCallEntry(
         },
         toolCall.arguments,
       );
+    }
+    // Admitted calls occupy capacity (pending) until they settle or are freed:
+    // a parallel group prepares every call before any body completes, so
+    // completions alone under-count occupancy (#204076 P1). Started bodies
+    // release via finalizeExecutedToolCall's reservation-aware charge; skipped
+    // and disposed entries free via releaseAdmittedReservation below.
+    if (reserveSideEffectBudget(batch.sideEffectBudgetState, toolCall.name, resolution.kind === "resolved" ? resolution.tool : undefined) !== undefined) {
+      (batch.sideEffectReserved ??= new Set()).add(toolCall);
     }
   }
   await emitToolExecutionStart(batch, toolCall, hideFromChannelProgress);
