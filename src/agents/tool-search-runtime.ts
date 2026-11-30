@@ -502,7 +502,14 @@ export class ToolSearchRuntime {
     // spend it at finalisation). Without this, two parallel dispatches pass an
     // empty-state check simultaneously. The in-flight guard additionally covers
     // dispatches admitted after the first execution started but before it lands.
-    const pendingExecutions = this.sideEffectPendingExecutions.get(entry.name) ?? 0;
+    // With a shared budget map, occupancy lives there so the agent loop and
+    // catalog dispatch see each other's admitted-but-unfinished calls; the
+    // runtime-local map only backs headless/code-mode callers with no state.
+    const localPending = this.sideEffectPendingExecutions.get(entry.name) ?? 0;
+    // When a shared map exists it is the single occupancy authority for both
+    // consumers; adding the runtime-local mirror would double-count this same
+    // catalog's own admitted calls. The local map only backs headless callers.
+    const pendingExecutions = budgetState ? (budgetState.pending.get(entry.name) ?? 0) : localPending;
     if (budgetTool && (budgetState || inFlightForTarget || pendingExecutions > 0)) {
       const budgetCap = typeof budgetTool.sideEffect === "number" ? budgetTool.sideEffect : 1;
       const completedNow = budgetState?.counts.get(entry.name) ?? 0;
@@ -553,6 +560,7 @@ export class ToolSearchRuntime {
       this.sideEffectInFlight.add(entry.name);
       const pending = (this.sideEffectPendingExecutions.get(entry.name) ?? 0) + 1;
       this.sideEffectPendingExecutions.set(entry.name, pending);
+      budgetState?.pending.set(entry.name, (budgetState.pending.get(entry.name) ?? 0) + 1);
     }
     // The pending reservation admitted above only covers catalog execution. If
     // schema validation now rejects this dispatch, nothing will run, so release
@@ -569,6 +577,14 @@ export class ToolSearchRuntime {
         this.sideEffectPendingExecutions.delete(entry.name);
       } else {
         this.sideEffectPendingExecutions.set(entry.name, remaining);
+      }
+      if (budgetState) {
+        const sharedRemaining = (budgetState.pending.get(entry.name) ?? 1) - 1;
+        if (sharedRemaining <= 0) {
+          budgetState.pending.delete(entry.name);
+        } else {
+          budgetState.pending.set(entry.name, sharedRemaining);
+        }
       }
     };
     bindJoinedCollectorInvocation(entry.tool, toolCallId);
