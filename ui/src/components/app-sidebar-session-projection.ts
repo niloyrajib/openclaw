@@ -90,8 +90,6 @@ export type SidebarVisibleSections = {
     visibleLimit: number;
     collapsedVisibleRowCount: number;
     renderHeader: boolean;
-    /** Only the native, ungrouped Other section reveals held rows on scroll. */
-    continuesOnScroll?: boolean;
   })[];
   visibleRows: SidebarRecentSession[];
 };
@@ -258,7 +256,7 @@ export class SidebarSessionProjection {
       host.sessionOwnershipVisibility,
       data.sessionsLoading,
       data.sessionsStartupPending,
-      data.sessionsResult?.hasMore,
+      data.sidebarPages.presentation(),
       data.sessionListError,
       data.sessionCatalogRefreshStatus,
       data.loadingMoreSessionCatalogIds,
@@ -672,7 +670,6 @@ export class SidebarSessionProjection {
           visibleLimit,
           collapsedVisibleRowCount,
           renderHeader,
-          continuesOnScroll: !input.sections && grouping === "none" && section.id === "ungrouped",
         }),
       );
     }
