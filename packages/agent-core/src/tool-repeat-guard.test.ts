@@ -325,6 +325,7 @@ describe("completed-effect budget (side_effect_budget)", () => {
   // preparation/launch seam in agent-loop.test-support; tracking separately
   // rather than pinning timing-fragile behaviour here.
 
+
   it("leaves tools without the sideEffect declaration unaffected by the budget", async () => {
     const executed: string[] = [];
     const { agent } = captureAgent([makeTool("read", executed)], {}, turns(5, (i) => makeCall("read", {}, `r${i}`)));
