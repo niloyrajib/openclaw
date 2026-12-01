@@ -603,6 +603,7 @@ export async function handleSendChat(
       ...(workContext ? { workContext } : {}),
       ...(appContext ? { appContext } : {}),
       createdAt: Date.now(),
+      ...(opts?.widgetPrompt ? { widgetPrompt: true } : {}),
       ...(resumedEdit?.orderKey !== undefined ? { orderKey: resumedEdit.orderKey } : {}),
       attachments: deliveredAttachments.length ? deliveredAttachments : undefined,
       refreshSessions,
