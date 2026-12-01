@@ -24,7 +24,10 @@ import {
   resolveConfiguredModelRef,
   resolveDefaultModelForAgent,
 } from "../agents/model-selection.js";
-import { resolveThinkingDefaultCore } from "../agents/model-thinking-default-core.js";
+import {
+  resolveConfiguredThinkingDefaultCore,
+  resolveThinkingDefaultCore,
+} from "../agents/model-thinking-default-core.js";
 import { publishedModelCatalogOwnerMatchesAgent } from "../agents/prepared-model-catalog-owner.js";
 import { resolveSessionModelRef } from "../agents/session-model-ref.js";
 import {
@@ -34,6 +37,7 @@ import {
 import {
   normalizeThinkLevel,
   resolveSupportedThinkingLevelFromProfile,
+  resolveThinkingDefaultFromProfile,
   resolveThinkingProfile,
   type ThinkingCatalogResolver,
 } from "../auto-reply/thinking.js";
@@ -141,11 +145,15 @@ function resolveGatewayModelThinkingFacts(
   if (cached) {
     return cached;
   }
+  const candidate = params.catalogResolver?.({
+    provider: thinkingPolicyProvider,
+    model: params.model,
+  });
   const thinkingProfile = resolveThinkingProfile({
     provider: thinkingPolicyProvider,
     model: params.model,
     catalog: params.modelCatalog,
-    catalogResolver: params.catalogResolver,
+    catalogResolver: params.catalogResolver ? () => candidate : undefined,
     agentRuntime,
     configuredReasoning: params.configuredReasoning,
     providerPolicySource: params.providerPolicySource,
@@ -153,17 +161,17 @@ function resolveGatewayModelThinkingFacts(
   const thinkingLevels = thinkingProfile.levels.map(({ id, label }) => ({ id, label }));
   let thinkingDefault: GatewayModelThinkingProfile["thinkingDefault"];
   if (thinkingLevels.length > 0) {
-    const defaultLevel = resolveThinkingDefaultCore({
-      cfg: params.cfg,
-      agentId: params.agentId,
-      withoutAgentThinkingDefault: params.withoutAgentThinkingDefault,
-      provider: params.provider,
-      model: params.model,
-      catalog: params.modelCatalog,
-      catalogResolver: params.catalogResolver,
-      agentRuntime,
-      providerPolicySource: params.providerPolicySource,
-    });
+    // A different physical donor or reasoning override can have a different default. Only the
+    // exact same logical row and hook inputs can reuse the profile we already asked for.
+    const sameProfile =
+      candidate &&
+      thinkingPolicyProvider === params.provider &&
+      (params.configuredReasoning === undefined ||
+        params.configuredReasoning === (candidate.configuredReasoning ?? candidate.reasoning));
+    const defaultLevel = sameProfile
+      ? (resolveConfiguredThinkingDefaultCore(params) ??
+        resolveThinkingDefaultFromProfile(thinkingProfile, candidate))
+      : resolveThinkingDefaultCore({ ...params, catalog: params.modelCatalog, agentRuntime });
     const resolved = resolveGatewaySessionThinkingLevel(params, thinkingProfile, defaultLevel);
     // A harness-only Ultra choice must not invent an unsupported Off default.
     // An explicit Ultra default remains valid even without native effort controls.

@@ -1,15 +1,27 @@
 import { dirname } from "node:path";
-import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import {
+  findNormalizedProviderValue,
+  normalizeProviderId,
+} from "@openclaw/model-catalog-core/provider-id";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import type { ModelCompatConfig } from "../../config/types.models.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { canAccess } from "../../infra/path-existence.js";
 import type { ModelRequestHeaders } from "../../llm/types.js";
 import { planEffectiveModelCatalogRows } from "../../model-catalog/index.js";
 import { buildEffectiveManifestProviderConfig } from "../../plugins/provider-catalog.js";
+import { hasUsableCustomProviderApiKey } from "../model-auth-provider-config.js";
+import { resolveManagedSecretRefRuntimeProviderAuth } from "../model-auth-runtime-config.js";
 import { mergeProviderModels, type ProviderModelCatalog } from "../models-config.merge.js";
+import { getPluginModelCatalogBinding } from "../plugin-model-catalog-binding.js";
 import { loadPersistedPluginModelCatalogs } from "../plugin-model-catalog-execution.js";
 import type { PersistedPluginModelCatalog } from "../plugin-model-catalog-read.types.js";
 import { filterGeneratedPluginModelCatalogProviders } from "../plugin-model-catalog.js";
+import {
+  authStorageCatalogReaders,
+  type AuthStorageCatalogSnapshot,
+} from "./auth-storage-projection.js";
+import type { AuthStorage } from "./auth-storage.core.js";
 import type { ModelsConfig, ProviderAuthMode } from "./model-registry-schema.js";
 
 export type RegistryProviderSources = Record<
@@ -83,6 +95,7 @@ function mergeCompat(
 }
 
 export async function readModelRegistryPluginCatalogs(
+  authStorage: AuthStorage,
   modelsJsonPath: string,
   options: { config?: OpenClawConfig; modelsJsonContents?: string | null },
 ): Promise<{ catalogs: readonly PersistedPluginModelCatalog[]; error?: string }> {
@@ -93,14 +106,25 @@ export async function readModelRegistryPluginCatalogs(
   ) {
     return { catalogs: [] };
   }
+  const reader = authStorageCatalogReaders.get(authStorage);
+  let catalogs: PersistedPluginModelCatalog[];
   try {
-    return { catalogs: await loadPersistedPluginModelCatalogs(dirname(modelsJsonPath)) };
+    catalogs = await loadPersistedPluginModelCatalogs(
+      dirname(modelsJsonPath),
+      undefined,
+      reader?.env,
+    );
   } catch (error) {
     return {
       catalogs: [],
       error: `Failed to load generated plugin model catalogs: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
+  // The disk catalog can outlive an account change through another SDK instance.
+  if (catalogs.length && reader?.reload) {
+    await reader.reload();
+  }
+  return { catalogs };
 }
 
 export interface ProviderRequestConfig {
@@ -176,8 +200,8 @@ export function projectProviderRequestConfig(config: {
 
 /**
  * Admits generated providers the catalog plugin still owns, then describes their listed models
- * with the effective catalog rows (bundled plus hosted). Read-time only: callers that persist
- * generated rows use the plain admission filter so stored rows stay as discovered.
+ * with the effective catalog rows (bundled plus hosted). Only this discovery's live rows or
+ * a saved listing with the same provider, source and account can supply inventory.
  *
  * The account listing alone decides which models exist: an unlisted catalog row is never added,
  * and a listed ID without a catalog row keeps its discovered values. For a listed ID with a catalog
@@ -190,6 +214,7 @@ export function projectProviderRequestConfig(config: {
  */
 export function readGeneratedPluginModelCatalogProviders<
   T extends {
+    baseUrl?: string;
     models?: readonly {
       id: string;
       cost?: unknown;
@@ -197,11 +222,79 @@ export function readGeneratedPluginModelCatalogProviders<
       compat?: ModelCompatConfig;
     }[];
   },
->(params: Parameters<typeof filterGeneratedPluginModelCatalogProviders<T>>[0]): Record<string, T> {
-  const providers = filterGeneratedPluginModelCatalogProviders(params);
+>(
+  params: Parameters<typeof filterGeneratedPluginModelCatalogProviders<T>>[0] &
+    Partial<AuthStorageCatalogSnapshot> & {
+      liveProviderIds?: readonly string[];
+      hasAuth: (provider: string) => boolean;
+    },
+): Record<string, T> {
+  const { catalogPluginId: pluginId, pluginMetadataSnapshot } = params;
+  if (!pluginId) {
+    return {};
+  }
+  const fingerprints = asOptionalRecord(
+    asOptionalRecord(params.parsedCatalog)?.listingFingerprints,
+  );
+  const admitted: Record<string, T> = {};
+  const savedRows = new Map(Object.entries(params.providers));
+  // The planner names the exact keys it observed. A saved alias is not a fresh listing.
+  for (const key of params.liveProviderIds ?? []) {
+    const row = savedRows.get(key);
+    if (row) {
+      admitted[key] = row;
+      savedRows.delete(key);
+    }
+  }
+  for (const [key, row] of savedRows) {
+    const provider = normalizeProviderId(key);
+    const saved = fingerprints?.[provider];
+    const method = typeof saved === "string" && saved.split(":", 1)[0];
+    if (
+      (method !== "apiKey" && method !== "auth" && method !== "source") ||
+      saved !==
+        getPluginModelCatalogBinding({
+          method,
+          readRequestKey: params.readRequestKey,
+          provider,
+          pluginId,
+          metadata: pluginMetadataSnapshot,
+          config: params.config ?? {},
+          env: params.env ?? process.env,
+          authStore: params.authStore,
+          credentials: params.credentials,
+        })
+    ) {
+      continue;
+    }
+    // A bound listing may omit its configured URL rather than save a private path or token.
+    const baseUrl =
+      row.baseUrl ??
+      findNormalizedProviderValue(params.config?.models?.providers, provider)?.baseUrl;
+    if (baseUrl) {
+      admitted[key] = row.baseUrl ? row : { ...row, baseUrl };
+    }
+  }
+  const providers = filterGeneratedPluginModelCatalogProviders({ ...params, providers: admitted });
   const plugin = params.pluginMetadataSnapshot?.manifestRegistry?.plugins.find(
     (candidate) => candidate.id === params.catalogPluginId,
   );
+  if (
+    params.liveProviderIds?.length &&
+    plugin?.activation?.onStartup === false &&
+    !Object.keys(providers).some(
+      (provider) =>
+        params.hasAuth(provider) ||
+        hasUsableCustomProviderApiKey(params.config, provider) ||
+        resolveManagedSecretRefRuntimeProviderAuth({ cfg: params.config, provider }) !== undefined,
+    )
+  ) {
+    // Lack of an executable credential suppresses live/static activation, not a saved
+    // listing whose exact account generation already matched (including its OAuth fence).
+    for (const key of params.liveProviderIds ?? []) {
+      delete providers[key];
+    }
+  }
   if (!plugin?.modelCatalog?.providers) {
     return providers;
   }

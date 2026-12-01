@@ -1,5 +1,5 @@
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
-import { isCanonicalDottedDecimalIPv4, isLoopbackIpAddress } from "@openclaw/net-policy/ip";
+import { isCanonicalDottedDecimalIPv4 } from "@openclaw/net-policy/ip";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import {
   createConfiguredProviderModelResolver,
@@ -17,10 +17,14 @@ import {
   PREPARED_THINKING_POLICY,
   type ThinkingCatalogPolicyCarrier,
 } from "../plugins/provider-thinking-catalog.js";
+import { groupPluginRecords } from "../plugins/record-groups.js";
 import { mergeConfiguredThinkingLevelMap } from "./model-catalog-metadata.js";
 import type { ModelCatalogEntry } from "./model-catalog.types.js";
 import { splitTrailingAuthProfile } from "./model-ref-profile.js";
-import { openAIModelCatalogRoutePolicy } from "./openai-model-routes.js";
+import {
+  createModelCatalogIdentityKeyResolver,
+  openAIModelCatalogRoutePolicy,
+} from "./openai-model-routes.js";
 import { createProviderModelCatalogRoutePolicy } from "./provider-model-route.js";
 
 export type ModelCatalogRouteProjection =
@@ -43,6 +47,30 @@ type ModelCatalogLogicalOverrides = Partial<
     | "input"
   >
 >;
+
+/** A model has an implicit native runtime only if all its native donors agree. */
+export function singleModelCatalogNativeRuntime(variants?: readonly ModelCatalogEntry[]) {
+  let runtime: string | undefined;
+  for (const variant of variants ?? []) {
+    if (variant.nativeRuntime) {
+      if (runtime && runtime !== variant.nativeRuntime) {
+        return undefined;
+      }
+      runtime = variant.nativeRuntime;
+    }
+  }
+  return runtime;
+}
+
+/** Native readiness needs only membership; API donors cannot introduce a native owner. */
+export function createNativeCatalogRuntimeLookup(variants: readonly ModelCatalogEntry[]) {
+  const keyOf = createModelCatalogIdentityKeyResolver();
+  const native = groupPluginRecords(
+    variants.filter((entry) => entry.nativeRuntime),
+    keyOf,
+  );
+  return (entry: ModelCatalogEntry) => (native.size ? native.get(keyOf(entry)) : undefined);
+}
 
 /** Prepares configured-row indexes for one stable catalog config and policy projection. */
 export function createConfiguredModelCatalogOverridesResolver(params: {
@@ -238,7 +266,7 @@ export const isLocalBaseUrl = (baseUrl: string) => {
   const host = normalizeLowercaseStringOrEmpty(url.hostname).replace(/^\[|\]$/g, "");
   return (
     host === "localhost" ||
-    (isCanonicalDottedDecimalIPv4(host) && isLoopbackIpAddress(host)) ||
+    (host.startsWith("127.") && isCanonicalDottedDecimalIPv4(host)) ||
     host === "0.0.0.0" ||
     host === "::" ||
     host === "::1" ||

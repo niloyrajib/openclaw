@@ -43,7 +43,6 @@ function resolveModelCatalogServiceTiers(params: {
   const route = evaluation.selectedRoute;
   const credential = evaluation.selectedCredential;
   if (
-    !params.isCurrent() ||
     evaluation.availability !== true ||
     !credential ||
     credential.source === "harness" ||
@@ -53,13 +52,7 @@ function resolveModelCatalogServiceTiers(params: {
     return undefined;
   }
   const readAccountTiers = () => {
-    if (
-      route.requestTransportOverrides === "present" ||
-      snapshot.refreshFailed ||
-      snapshot.pendingProviders?.some(
-        (provider) => normalizeProviderId(provider) === normalizeProviderId(entry.provider),
-      )
-    ) {
+    if (route.requestTransportOverrides === "present") {
       return undefined;
     }
     const outcome = snapshot.providerOutcomes?.find(
@@ -82,7 +75,13 @@ function resolveModelCatalogServiceTiers(params: {
           route,
         }),
     );
-    return observation ? [...observation.serviceTiers] : undefined;
+    return observation &&
+      !snapshot.refreshFailed &&
+      !snapshot.pendingProviders?.some(
+        (provider) => normalizeProviderId(provider) === normalizeProviderId(entry.provider),
+      )
+      ? [...observation.serviceTiers]
+      : undefined;
   };
   // API-key Responses accept every tier unless the key's account catalog says otherwise.
   if (
@@ -93,9 +92,12 @@ function resolveModelCatalogServiceTiers(params: {
     route.api === "openai-responses" &&
     supportsOpenAIResponsesFastMode({ provider: "openai", ...route })
   ) {
-    return readAccountTiers() ?? [...(params.modelServiceTiers ?? ["priority", "ultrafast"])];
+    return params.isCurrent()
+      ? (readAccountTiers() ?? [...(params.modelServiceTiers ?? ["priority", "ultrafast"])])
+      : undefined;
   }
-  return credential.source === "profile" ? readAccountTiers() : undefined;
+  const tiers = credential.source === "profile" ? readAccountTiers() : undefined;
+  return tiers && params.isCurrent() ? tiers : undefined;
 }
 
 /** Harness policy can remove tiers from account/route evidence, never grant new ones. */
@@ -129,29 +131,35 @@ export function projectModelServiceTiers(
 }
 
 /** Keeps concrete route, auth, cost, and provider parameters out of public model rows. */
-export function buildPublicModelProjection(
-  entry: ModelCatalogEntry,
-  options: { includeDetails?: boolean } = {},
-): ModelChoice {
-  const contextWindow = resolvePositiveSafeInteger(entry.contextWindow);
-  const contextTokens = resolvePositiveSafeInteger(entry.contextTokens);
-  const family = normalizeModelFamily(entry.family);
-  return {
-    id: entry.id,
-    name: entry.name,
-    provider: entry.provider,
-    ...(entry.alias ? { alias: entry.alias } : {}),
-    ...(family ? { family } : {}),
-    ...(contextWindow ? { contextWindow } : {}),
-    ...(contextTokens ? { contextTokens } : {}),
-    ...(entry.baseUrl ? { local: isLocalBaseUrl(entry.baseUrl) } : {}),
-    ...(options.includeDetails && entry.input?.length ? { input: entry.input } : {}),
-    ...(entry.contextWindows ? { contextWindows: entry.contextWindows } : {}),
-    ...(entry.contextWindowDefault ? { contextWindowDefault: entry.contextWindowDefault } : {}),
-    ...(typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {}),
-    ...(typeof entry.compat?.supportsTools === "boolean"
-      ? { supportsTools: entry.compat.supportsTools }
-      : {}),
+export function createPublicModelProjection(options: { includeDetails?: boolean }) {
+  const endpoints = new Map<string, boolean>();
+  return (entry: ModelCatalogEntry): ModelChoice => {
+    const baseUrl = entry.baseUrl;
+    let local = baseUrl ? endpoints.get(baseUrl) : undefined;
+    if (baseUrl && local === undefined) {
+      local = isLocalBaseUrl(baseUrl);
+      endpoints.set(baseUrl, local);
+    }
+    const contextWindow = resolvePositiveSafeInteger(entry.contextWindow);
+    const contextTokens = resolvePositiveSafeInteger(entry.contextTokens);
+    const family = normalizeModelFamily(entry.family);
+    return {
+      id: entry.id,
+      name: entry.name,
+      provider: entry.provider,
+      ...(entry.alias ? { alias: entry.alias } : {}),
+      ...(family ? { family } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+      ...(contextTokens ? { contextTokens } : {}),
+      ...(local === undefined ? {} : { local }),
+      ...(options.includeDetails && entry.input?.length ? { input: entry.input } : {}),
+      ...(entry.contextWindows ? { contextWindows: entry.contextWindows } : {}),
+      ...(entry.contextWindowDefault ? { contextWindowDefault: entry.contextWindowDefault } : {}),
+      ...(typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {}),
+      ...(typeof entry.compat?.supportsTools === "boolean"
+        ? { supportsTools: entry.compat.supportsTools }
+        : {}),
+    };
   };
 }
 

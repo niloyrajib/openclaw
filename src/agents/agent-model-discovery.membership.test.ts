@@ -1,9 +1,13 @@
 import { expect, it } from "vitest";
-import type { ModelProviderConfig } from "../config/types.models.js";
-import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
 import { discoverModelsFromCapturedSources } from "./agent-model-discovery.js";
-import { PLUGIN_MODEL_CATALOG_GENERATED_BY } from "./plugin-model-catalog.js";
+import { configFor } from "./model-auth.fixtures.test-support.js";
+import { createCapturedAuthStorage } from "./sessions/auth-storage-captured.js";
 import { AuthStorage } from "./sessions/auth-storage.js";
+import {
+  boundCatalog,
+  capturedCatalog,
+  pluginOwnerSnapshot,
+} from "./sessions/model-registry.test-support.js";
 
 const generatedProvider = {
   api: "openai-completions" as const,
@@ -11,59 +15,59 @@ const generatedProvider = {
   apiKey: "cached-key-is-not-current-auth",
   models: [{ id: "retained-model", name: "Generated model", contextWindow: 65536 }],
 };
-const catalogOwner = { id: "catalog-owner", providers: ["fixture"] };
-function catalogs(
-  providers: Record<string, typeof generatedProvider> = { fixture: generatedProvider },
-) {
-  const contents = JSON.stringify({ generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY, providers });
-  return [{ pluginId: "catalog-owner", contents }];
-}
-const deferredMetadata = createPluginMetadataSnapshotFixture({
-  plugins: [{ ...catalogOwner, activation: { onStartup: false } }],
+const owner = "catalog-owner";
+const providers = { fixture: generatedProvider };
+const deferredMetadata = pluginOwnerSnapshot("fixture", owner, {
+  activation: { onStartup: false },
 });
 
 type Sources = Parameters<typeof discoverModelsFromCapturedSources>[1];
-function readCatalog(authStorage: AuthStorage, overrides: Partial<Sources> = {}) {
+function readCatalog(overrides: Partial<Sources> = {}, authStorage = AuthStorage.inMemory()) {
   return discoverModelsFromCapturedSources(authStorage, {
     config: {},
     modelsJsonContents: null,
-    pluginCatalogs: catalogs(),
+    pluginCatalogs: [capturedCatalog(owner, providers)],
     pluginMetadataSnapshot: deferredMetadata,
     ...overrides,
   });
-}
-function configured(fixture: ModelProviderConfig) {
-  return { models: { providers: { fixture } } };
 }
 function authoredModel(id: string, name: string, contextWindow: number) {
   return { ...generatedProvider, models: [{ id, name, contextWindow }] };
 }
 
-it.each(["runtime", "configured"])("keeps a deferred catalog with a current %s key", (source) => {
-  const auth = AuthStorage.inMemory();
-  if (source === "runtime") {
-    auth.setRuntimeApiKey("fixture", "current-runtime-key");
-  }
-  const config =
-    source === "configured"
-      ? configured({ ...generatedProvider, apiKey: "current-configured-key", models: [] })
-      : {};
-  const registry = readCatalog(auth, { config });
-
+it("admits only this account's saved listing or this discovery's live rows", () => {
+  const configured = (apiKey: string) =>
+    configFor("fixture", generatedProvider.baseUrl, { api: generatedProvider.api, apiKey });
+  const facts = {
+    config: configured("current-configured-key"),
+    env: {},
+    credentials: {},
+    authStore: { version: 1, profiles: {} },
+  };
+  const pluginCatalogs = [
+    boundCatalog("fixture", owner, generatedProvider, { ...facts, metadata: deferredMetadata }),
+  ];
+  const storage = createCapturedAuthStorage(facts);
+  const registry = readCatalog({ config: facts.config, pluginCatalogs }, storage);
   expect(registry.find("fixture", "retained-model")).toMatchObject({
     name: "Generated model",
     contextWindow: 65536,
   });
 
-  if (source === "runtime") {
-    auth.removeRuntimeApiKey("fixture");
-    registry.refresh();
-    expect(registry.getAll()).toEqual([]);
-  }
+  expect(
+    readCatalog({ config: configured("other-configured-key"), pluginCatalogs }, storage).getAll(),
+  ).toEqual([]);
+  expect(readCatalog({ config: facts.config }, storage).getAll()).toEqual([]);
+  const live = { pluginCatalogs: [capturedCatalog(owner, providers, ["fixture"])] };
+  expect(readCatalog(live).getAll()).toEqual([]);
+  const current = AuthStorage.inMemory({
+    fixture: { type: "api_key", key: "current-runtime-key" },
+  });
+  expect(readCatalog(live, current).find("fixture", "retained-model")).toBeDefined();
 });
 
 it("preserves authored rows independently of deferred generated membership", () => {
-  const registry = readCatalog(AuthStorage.inMemory(), {
+  const registry = readCatalog({
     modelsJsonContents: JSON.stringify({
       providers: {
         fixture: authoredModel("retained-model", "Authored model", 32768),
@@ -80,26 +84,27 @@ it("preserves authored rows independently of deferred generated membership", () 
 });
 
 it("does not use an unowned provider's authentication to revive a deferred owner", () => {
+  const unrelated = AuthStorage.inMemory({
+    unrelated: { type: "api_key", key: "unrelated-current-key" },
+  });
   const registry = readCatalog(
-    AuthStorage.inMemory({ unrelated: { type: "api_key", key: "unrelated-current-key" } }),
     {
-      pluginCatalogs: catalogs({ fixture: generatedProvider, unrelated: generatedProvider }),
+      pluginCatalogs: [
+        capturedCatalog(owner, { ...providers, unrelated: generatedProvider }, ["unrelated"]),
+      ],
     },
+    unrelated,
   );
 
   expect(registry.getAll()).toEqual([]);
 });
 
 it("excludes generated native inventory for a configured proxy endpoint", () => {
-  const registry = readCatalog(AuthStorage.inMemory(), {
-    config: configured({ baseUrl: "https://proxy.example/v1", models: [] }),
-    pluginMetadataSnapshot: createPluginMetadataSnapshotFixture({
-      plugins: [
-        {
-          ...catalogOwner,
-          providerEndpoints: [{ endpointClass: "openai-public", hosts: ["fixture.example"] }],
-        },
-      ],
+  const registry = readCatalog({
+    config: configFor("fixture", "https://proxy.example/v1"),
+    pluginCatalogs: [capturedCatalog(owner, providers, ["fixture"])],
+    pluginMetadataSnapshot: pluginOwnerSnapshot("fixture", owner, {
+      providerEndpoints: [{ endpointClass: "openai-public", hosts: ["fixture.example"] }],
     }),
   });
   expect(registry.getError()).toBeUndefined();
@@ -113,22 +118,19 @@ it.each([
   { source: "https://fixture.example/v1", baseUrl: undefined, allowed: true },
   { source: "https://proxy.example/v1", baseUrl: undefined, allowed: false },
 ])(
-  "admits retained runtime inventory from $source for configured origin $baseUrl",
+  "admits runtime inventory from $source for configured origin $baseUrl",
   ({ source, baseUrl, allowed }) => {
-    const registry = readCatalog(AuthStorage.inMemory(), {
-      config: baseUrl ? configured({ baseUrl, models: [] }) : {},
-      pluginCatalogs: catalogs({ fixture: { ...generatedProvider, baseUrl: source } }),
-      pluginMetadataSnapshot: createPluginMetadataSnapshotFixture({
-        plugins: [
-          {
-            ...catalogOwner,
-            modelCatalog: {
-              discovery: { fixture: "runtime" },
-              configuredEndpointDiscovery: ["fixture"],
-              providers: { fixture: { baseUrl: "https://fixture.example/v1", models: [] } },
-            },
-          },
-        ],
+    const registry = readCatalog({
+      config: baseUrl ? configFor("fixture", baseUrl) : {},
+      pluginCatalogs: [
+        capturedCatalog(owner, { fixture: { ...generatedProvider, baseUrl: source } }, ["fixture"]),
+      ],
+      pluginMetadataSnapshot: pluginOwnerSnapshot("fixture", owner, {
+        modelCatalog: {
+          discovery: { fixture: "runtime" },
+          configuredEndpointDiscovery: ["fixture"],
+          providers: { fixture: { baseUrl: generatedProvider.baseUrl, models: [] } },
+        },
       }),
     });
     expect(registry.getError()).toBeUndefined();

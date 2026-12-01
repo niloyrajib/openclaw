@@ -7,6 +7,7 @@ import {
 } from "openclaw/plugin-sdk/agent-sessions";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { observeHostDataSql } from "../../../test/helpers/sqlite-statement-execution-counter.js";
+import { withPluginMetadataSnapshotScope } from "../../plugins/current-plugin-metadata-snapshot.js";
 import * as providerRuntime from "../../plugins/provider-runtime.runtime.js";
 import * as sdkDeprecation from "../../plugins/sdk-deprecation.js";
 import { createDeferredCore } from "../../shared/deferred.js";
@@ -59,6 +60,14 @@ import {
   createSqliteAuthRefreshFixture,
 } from "./auth-storage.test-support.js";
 import { ModelRegistry as CoreModelRegistry } from "./model-registry.core.js";
+import {
+  pluginOwnerSnapshot,
+  catalogAuth,
+  boundCatalog,
+  persistCatalogs,
+  providerConfig,
+  writeModelsFile,
+} from "./model-registry.test-support.js";
 
 const providerOAuthMocks = {
   login: vi.fn<typeof providerRuntime.loginProviderOAuthWithPlugin>(),
@@ -766,21 +775,39 @@ describe("SQLite auth storage", () => {
     expect(storage.get("test-oauth")).toMatchObject(identity);
   });
 
+  it("loads only the saved listing for the SDK auth storage's current account", async () => {
+    const provider = "fixture";
+    const config = {};
+    const metadata = pluginOwnerSnapshot(provider);
+    const { authStore } = catalogAuth("synthetic-account-a", provider);
+    writeProfiles(authStore.profiles);
+    const modelsPath = writeModelsFile(agentDir);
+    const listing = providerConfig([{ id: "account-a-only" }], {
+      baseUrl: "https://fixture.example/v1",
+    });
+    await persistCatalogs(
+      agentDir,
+      boundCatalog(provider, provider, listing, { config, metadata, authStore, env: {} }),
+    );
+    const storage = await PublicAuthStorage.forAgentAsync(agentDir, config);
+    const registry = await withPluginMetadataSnapshotScope(
+      metadata,
+      () => PublicModelRegistry.createAsync(storage, modelsPath, { config }),
+      { config, trustConfigIdentity: true },
+    );
+    expect(registry.find(provider, "account-a-only")).toBeDefined();
+    const peer = await PublicAuthStorage.forAgentAsync(agentDir, config);
+    await peer.setAsync(provider, { type: "api_key", key: "synthetic-account-b" });
+    await registry.refreshAsync();
+    expect(registry.find(provider, "account-a-only")).toBeUndefined();
+  });
+
   it("preserves public default directories and explicit undefined factory arguments", async () => {
     vi.stubEnv("OPENCLAW_AGENT_DIR", agentDir);
     writeProfiles({ "openai:default": createApiKeyCredential("openai", "synthetic-default-key") });
-    fs.writeFileSync(
-      path.join(agentDir, "models.json"),
-      JSON.stringify({
-        providers: {
-          fixture: {
-            baseUrl: "https://fixture.invalid/v1",
-            api: "openai-completions",
-            models: [{ id: "selected" }],
-          },
-        },
-      }),
-    );
+    writeModelsFile(agentDir, {
+      fixture: providerConfig([{ id: "selected" }], { baseUrl: "https://fixture.invalid/v1" }),
+    });
     const sync = PublicAuthStorage.forAgent();
     const async = await PublicAuthStorage.forAgentAsync(undefined);
     for (const storage of [

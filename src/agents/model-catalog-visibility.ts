@@ -28,7 +28,6 @@ import {
 import {
   createModelCatalogIdentityKeyResolver,
   openAIModelCatalogRoutePolicy,
-  resolveModelCatalogIdentityKey,
 } from "./openai-model-routes.js";
 
 type ModelCatalogVisibilityView = "default" | "configured" | "all";
@@ -102,6 +101,7 @@ export async function prepareLogicalVisibleModelCatalog(
     prepareEntry(
       entry: ModelCatalogEntry,
       routeVariants: readonly ModelCatalogEntry[],
+      identityKey: string,
     ): (() => LogicalModelCatalogEntryState) | Promise<() => LogicalModelCatalogEntryState>;
   },
 ): Promise<() => ModelCatalogEntry[]> {
@@ -118,7 +118,7 @@ export async function prepareLogicalVisibleModelCatalog(
   // Typed-only rows (chat:false, such as Decision models) are never chat choices; the policy
   // above still sees them so authored refs to them do not become placeholder chat rows.
   const chatCatalog = params.catalog.filter((entry) => entry.inference?.chat !== false);
-  const keyOf = createModelCatalogIdentityKeyResolver();
+  let keyOf = createModelCatalogIdentityKeyResolver();
   const catalogView = createModelCatalogView({
     cfg: params.cfg,
     catalog: chatCatalog,
@@ -147,13 +147,18 @@ export async function prepareLogicalVisibleModelCatalog(
         ];
   const readers = new Map<string, () => LogicalModelCatalogEntryState>();
   for (const entry of candidates) {
-    // Preparation can mutate later rows or replace the policy owner across each await.
-    const key = resolveModelCatalogIdentityKey(entry);
+    const key = keyOf(entry);
     if (!readers.has(key)) {
       const variants = catalogView.variantsOf(entry, key) ?? [entry];
-      const prepared = params.prepareEntry(variants[0] ?? entry, variants);
+      const prepared = params.prepareEntry(variants[0] ?? entry, variants, key);
       // Prepared-fact readers stay in the caller's synchronous authority boundary.
-      readers.set(key, typeof prepared === "function" ? prepared : await prepared);
+      if (typeof prepared === "function") {
+        readers.set(key, prepared);
+      } else {
+        readers.set(key, await prepared);
+        // A suspension can replace the policy owner or mutate subsequent rows.
+        keyOf = createModelCatalogIdentityKeyResolver();
+      }
     }
   }
   const { buildManifestBuiltInModelSuppressionResolver } =
@@ -203,8 +208,8 @@ export async function prepareLogicalVisibleModelCatalog(
       return catalog;
     };
     const publicationKeyOf = createModelCatalogIdentityKeyResolver();
-    const getEntryState = (entry: ModelCatalogEntry) => {
-      const state = states.get(publicationKeyOf(entry));
+    const getEntryState = (key: string) => {
+      const state = states.get(key);
       if (!state) {
         throw new Error("Model catalog publication omitted prepared entry state");
       }
@@ -212,12 +217,9 @@ export async function prepareLogicalVisibleModelCatalog(
     };
     const projectEntries = (entries: readonly ModelCatalogEntry[]) => {
       const projected = entries.flatMap((entry) => {
-        const state = getEntryState(entry);
-        const row = catalogView.readProjection(
-          entry,
-          state.routeProjection,
-          publicationKeyOf(entry),
-        ).entry;
+        const key = publicationKeyOf(entry);
+        const state = getEntryState(key);
+        const row = catalogView.readProjection(entry, state.routeProjection, key).entry;
         // A selected native runtime owns its opaque model; a donor label does not.
         if (
           row.inference?.chat === false ||
@@ -242,10 +244,10 @@ export async function prepareLogicalVisibleModelCatalog(
     const defaultVisibleCatalog = wildcard
       ? dedupeModelCatalogEntries([
           ...configuredCatalog,
-          ...chatCatalog.filter(
-            (entry) =>
-              configuredKeys.has(publicationKeyOf(entry)) || getEntryState(entry).authBacked,
-          ),
+          ...chatCatalog.filter((entry) => {
+            const key = publicationKeyOf(entry);
+            return configuredKeys.has(key) || getEntryState(key).authBacked;
+          }),
         ]).toSorted(compareModelCatalogEntries)
       : [];
     const visible = dedupeModelCatalogEntries(
@@ -256,10 +258,10 @@ export async function prepareLogicalVisibleModelCatalog(
       }),
     )
       .toSorted(compareModelCatalogEntries)
-      .filter(
-        (entry) =>
-          catalogKeys.has(publicationKeyOf(entry)) || configuredKeys.has(publicationKeyOf(entry)),
-      );
+      .filter((entry) => {
+        const key = publicationKeyOf(entry);
+        return catalogKeys.has(key) || configuredKeys.has(key);
+      });
     const preferredKeys = new Set([...visible, ...retained].map(publicationKeyOf));
     const preferred: ModelCatalogEntry[] = [];
     const routeBacked = new Set<ModelCatalogEntry>();
@@ -273,7 +275,7 @@ export async function prepareLogicalVisibleModelCatalog(
       if (!preferredKey && !wildcardRoute) {
         continue;
       }
-      const state = getEntryState(entry);
+      const state = getEntryState(key);
       if (!state.compatible && !configuredKeys.has(key)) {
         continue;
       }
@@ -289,8 +291,9 @@ export async function prepareLogicalVisibleModelCatalog(
       }
     }
     const kept = visible.filter((entry) => {
-      const state = getEntryState(entry);
-      const configured = configuredKeys.has(publicationKeyOf(entry));
+      const key = publicationKeyOf(entry);
+      const state = getEntryState(key);
+      const configured = configuredKeys.has(key);
       return (
         (state.compatible || configured) &&
         (!state.routeManaged || configured || routeBacked.has(entry))

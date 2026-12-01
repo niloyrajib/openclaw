@@ -26,7 +26,10 @@ import {
   resolveAuthProfileDatabasePath,
 } from "./auth-profiles/sqlite.js";
 import { MODELS_JSON_STATE } from "./models-config-state.js";
-import type { PluginModelCatalogAuthSnapshot } from "./plugin-model-catalog-auth.js";
+import {
+  preparePluginModelCatalogRecovery,
+  type PluginModelCatalogRecoveryInput,
+} from "./plugin-model-catalog-auth.js";
 import { withPluginModelCatalogWorker } from "./plugin-model-catalog-execution.js";
 import {
   readLegacyPluginModelCatalog,
@@ -601,12 +604,13 @@ export function migrateLegacyPluginModelCatalogs(params: {
 }
 
 /** Replaces rebuildable provider catalogs in the existing per-agent SQLite cache. */
-export async function replacePersistedPluginModelCatalogs(params: {
-  agentDir: string;
-  pluginCatalogWrites: Readonly<Record<string, string>>;
-  authSnapshot?: PluginModelCatalogAuthSnapshot;
-  env?: NodeJS.ProcessEnv;
-}): Promise<PluginModelCatalogReplacement> {
+export async function replacePersistedPluginModelCatalogs(
+  params: PluginModelCatalogRecoveryInput & {
+    agentDir: string;
+    pluginCatalogWrites: Readonly<Record<string, string>>;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<PluginModelCatalogReplacement> {
   const options = {
     ...pluginModelCatalogDatabaseOptions(params.agentDir),
     env: cloneEnvWithPlatformSemantics(params.env ?? process.env),
@@ -630,11 +634,14 @@ export async function replacePersistedPluginModelCatalogs(params: {
       throw error;
     }
   }
+  const recovery = await preparePluginModelCatalogRecovery(params, options.env);
   return await withPluginModelCatalogWorker(options, planned.size > 0, (scope) =>
     scope.execute({
       type: "catalog.replace",
       input: {
         planned: [...planned],
+        mergeListings: params.mergeListings,
+        ...recovery,
         authSnapshot: params.authSnapshot,
         env: { ...options.env, OPENCLAW_STATE_DIR: resolveStateDir(options.env) },
       },
@@ -645,7 +652,7 @@ export async function replacePersistedPluginModelCatalogs(params: {
 /** Removes only cached endpoints known to belong to a just-removed config entry. */
 export async function pruneRemovedProviderPluginModelCatalogs(params: {
   agentDir: string;
-  removedProviderBaseUrls: Readonly<Record<string, string>>;
+  removedProviderBaseUrls: Readonly<Record<string, string | null>>;
 }): Promise<boolean> {
   if (Object.keys(params.removedProviderBaseUrls).length === 0) {
     return false;
@@ -689,8 +696,8 @@ export type PluginModelCatalogMetadataSnapshot = Pick<PluginMetadataSnapshot, "o
 export function resolvePluginModelCatalogOwnerPluginId(params: {
   providerId: string;
   pluginMetadataSnapshot?: PluginModelCatalogMetadataSnapshot;
-  /** Generated catalogs may publish a CLI backend's models (claude-cli/<model>). */
-  includeCliBackends?: boolean;
+  /** Generated catalogs can include CLI models; account inventory cannot attest a CLI backend. */
+  catalogKind?: "generated" | "account";
 }): string | undefined {
   const snapshot = params.pluginMetadataSnapshot;
   const owners = snapshot?.owners;
@@ -698,11 +705,15 @@ export function resolvePluginModelCatalogOwnerPluginId(params: {
     return undefined;
   }
   const providerId = normalizeProviderId(params.providerId);
+  const cliOwners = owners.cliBackends.get(providerId);
+  if (params.catalogKind === "account" && cliOwners?.length) {
+    return undefined;
+  }
   const candidates = [
     owners.modelCatalogProviders.get(providerId),
     owners.providers.get(providerId),
     owners.setupProviders.get(providerId),
-    params.includeCliBackends ? owners.cliBackends.get(providerId) : undefined,
+    params.catalogKind === "generated" ? cliOwners : undefined,
   ].find((entry): entry is readonly string[] => Boolean(entry?.length));
   const pluginId = candidates?.length === 1 ? candidates[0] : undefined;
   if (!pluginId) {
@@ -722,7 +733,6 @@ export function resolvePluginModelCatalogOwnerPluginId(params: {
 /** Keeps generated catalog providers only when the catalog plugin still owns them. */
 export function filterGeneratedPluginModelCatalogProviders<T>(params: {
   catalogPluginId?: string;
-  isProviderAvailable?: (providerId: string) => boolean;
   config?: OpenClawConfig;
   parsedCatalog?: unknown;
   pluginMetadataSnapshot?: PluginModelCatalogMetadataSnapshot;
@@ -738,13 +748,13 @@ export function filterGeneratedPluginModelCatalogProviders<T>(params: {
   const plugin = params.pluginMetadataSnapshot.manifestRegistry?.plugins.find(
     (candidate) => candidate.id === params.catalogPluginId,
   );
-  const providers = Object.fromEntries(
+  return Object.fromEntries(
     Object.entries(params.providers).filter(
       ([providerId, provider]) =>
         resolvePluginModelCatalogOwnerPluginId({
           providerId,
           pluginMetadataSnapshot: params.pluginMetadataSnapshot,
-          includeCliBackends: true,
+          catalogKind: "generated",
         }) === params.catalogPluginId &&
         isProviderCatalogSourceAllowed({
           provider: providerId,
@@ -754,10 +764,4 @@ export function filterGeneratedPluginModelCatalogProviders<T>(params: {
         }),
     ),
   );
-  // Captured auth, not the retained catalog's credentials, admits deferred inventory.
-  return plugin?.activation?.onStartup === false &&
-    params.isProviderAvailable &&
-    !Object.keys(providers).some(params.isProviderAvailable)
-    ? {}
-    : providers;
 }

@@ -11,6 +11,7 @@ import { withExistingOpenClawStateDatabaseCurrentReadOnly } from "../state/openc
 import { loadPersistedAuthProfileStoreAtDatabasePath } from "./auth-profiles/persisted.js";
 import { readAuthProfileRows } from "./auth-profiles/sqlite-json.js";
 import { loadPersistedAuthProfileStoreFromRows } from "./auth-profiles/sqlite-read.js";
+import { matchesNonSecretApiKeyMarker, type PreparedApiKeyMarkers } from "./model-auth-markers.js";
 import {
   pluginModelCatalogCredentialValues,
   type PluginModelCatalogAuthSnapshot,
@@ -29,12 +30,15 @@ import {
 export type PluginModelCatalogCredentialOperations = {
   "catalog.removeCredentials": { input: { credentials: string[] }; output: void };
   "catalog.pruneRemovedProviders": {
-    input: { removedProviderBaseUrls: Record<string, string> };
+    input: { removedProviderBaseUrls: Record<string, string | null> };
     output: boolean;
   };
   "catalog.replace": {
     input: {
       planned: Array<[string, string]>;
+      mergeListings?: boolean;
+      configuredCopies?: string[];
+      apiKeyMarkers?: PreparedApiKeyMarkers;
       authSnapshot?: PluginModelCatalogAuthSnapshot;
       env: NodeJS.ProcessEnv;
     };
@@ -45,15 +49,10 @@ export type PluginModelCatalogCredentialOperations = {
 /** Apply removal-time endpoint facts to the current rows inside the writer transaction. */
 function pruneRemovedProviderCatalogEntriesInDatabase(params: {
   database: EngineConnection;
-  removedProviderBaseUrls: Readonly<Record<string, string>>;
+  removedProviderBaseUrls: Readonly<Record<string, string | null>>;
   updatedAt: number;
 }): boolean {
-  const removedProviders = Object.entries(params.removedProviderBaseUrls).flatMap(
-    ([providerId, baseUrl]) => {
-      const normalized = normalizePluginProviderBaseUrl(baseUrl);
-      return normalized ? [[providerId, normalized] as const] : [];
-    },
-  );
+  const removedProviders = Object.entries(params.removedProviderBaseUrls);
   const kysely = getNodeSqliteKysely<Pick<OpenClawAgentKyselyDatabase, "cache_entries">>(
     params.database,
   );
@@ -79,14 +78,26 @@ function pruneRemovedProviderCatalogEntriesInDatabase(params: {
       continue;
     }
     let removed = false;
-    for (const [providerId, normalizedBaseUrl] of removedProviders) {
+    for (const [providerId, removedUrl] of removedProviders) {
       const provider = catalog.providers[providerId];
+      const configuredRoute =
+        isRecord(catalog.listingFingerprints) &&
+        typeof catalog.listingFingerprints[providerId] === "string" &&
+        isRecord(provider) &&
+        provider.baseUrl === undefined;
+      const normalizedBaseUrl = removedUrl && normalizePluginProviderBaseUrl(removedUrl);
       if (
         isRecord(provider) &&
-        typeof provider.baseUrl === "string" &&
-        normalizePluginProviderBaseUrl(provider.baseUrl) === normalizedBaseUrl
+        (removedUrl === null ||
+          configuredRoute ||
+          (normalizedBaseUrl &&
+            typeof provider.baseUrl === "string" &&
+            normalizePluginProviderBaseUrl(provider.baseUrl) === normalizedBaseUrl))
       ) {
         delete catalog.providers[providerId];
+        if (isRecord(catalog.listingFingerprints)) {
+          delete catalog.listingFingerprints[providerId];
+        }
         removed = true;
       }
     }
@@ -160,7 +171,7 @@ export function bindSqliteWorkerBackend(
           });
         }
         if (command.type === "catalog.replace") {
-          const { planned, authSnapshot, env } = command.input;
+          const { planned, authSnapshot, env, apiKeyMarkers } = command.input;
           const removedCredentials =
             authSnapshot &&
             findRemovedPluginModelCatalogCredentials(
@@ -172,6 +183,18 @@ export function bindSqliteWorkerBackend(
           return replacePluginModelCatalogEntriesInDatabase({
             database: context.database,
             planned: new Map(planned),
+            mergeListings: command.input.mergeListings,
+            isApiKeyMarker: apiKeyMarkers
+              ? (value) => matchesNonSecretApiKeyMarker(value, apiKeyMarkers)
+              : undefined,
+            recoverableKeys:
+              authSnapshot &&
+              new Set([
+                ...(command.input.configuredCopies ?? []),
+                ...authSnapshot
+                  .flatMap(({ credentials }) => Object.values(credentials).flat())
+                  .filter((key) => !removedCredentials?.has(key)),
+              ]),
             removedCredentials,
             updatedAt: Date.now(),
           });

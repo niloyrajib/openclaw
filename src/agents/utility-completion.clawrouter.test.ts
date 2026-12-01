@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { text as readText } from "node:stream/consumers";
+import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, expect, it, vi } from "vitest";
 import { writeOpenAiResponsesText } from "../../test/helpers/openai-responses-sse.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -13,7 +14,9 @@ import {
 } from "../plugins/provider-discovery.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { buildPreparedModelCatalogSnapshot } from "./model-catalog.js";
+import { LivePluginModelCatalog } from "./plugin-model-catalog-listings.js";
 import { stripPluginModelCatalogCredentials } from "./plugin-model-catalog-repair.js";
+import type { PersistedPluginModelCatalog } from "./plugin-model-catalog.js";
 import { prepareCapturedRuntimeFacts } from "./prepared-model-runtime.configured-catalog.js";
 import { acquireAgentRunPreparedModelRuntime } from "./prepared-model-runtime.js";
 import { resetPreparedModelRuntimeSnapshotsForTest } from "./prepared-model-runtime.test-support.js";
@@ -22,6 +25,7 @@ import { completeWithPreparedSimpleCompletionModel } from "./simple-completion-e
 import { prepareSimpleCompletionModel } from "./simple-completion-runtime.js";
 import {
   assertPrepared,
+  completionConfig,
   completionContext,
   completionModelDefinition,
   startCompletionServer,
@@ -32,6 +36,8 @@ const modelId = "openai/gpt-6-luna";
 const chatModelId = "openai/gpt-6.1-sol";
 const chatRow = { id: chatModelId, upstream: "gpt-6.1-sol", capabilities: ["llm.chat"] };
 const baseUrl = "https://clawrouter.openclaw.ai/v1";
+const catalogBytes = (providers: Record<string, unknown>) =>
+  JSON.stringify({ generatedBy: "openclaw-plugin-model-catalog-v1", providers });
 const unsupported = {
   name: "FailoverError",
   message: "This model doesn't support chat; pick another model.",
@@ -115,29 +121,24 @@ it("prepares granted Luna chat and Decisions without leaking grants across crede
           ],
         });
       });
-      const cfg: OpenClawConfig = {
-        agents: {
-          defaults: {
-            workspace: state.workspaceDir,
-            utilityModel: { primary: "clawrouter/openai/gpt-6-luna", fallbacks: [] },
-          },
-        },
-        models: {
-          providers: {
-            clawrouter: {
-              baseUrl,
-              api: "openai-responses",
-              apiKey: "synthetic-granted",
-              models: [],
+      const routeConfig = { baseUrl, api: "openai-responses" as const };
+      const cfg = completionConfig(
+        "clawrouter",
+        { ...routeConfig, apiKey: "synthetic-granted", models: [] },
+        {
+          agents: {
+            defaults: {
+              workspace: state.workspaceDir,
+              utilityModel: { primary: "clawrouter/openai/gpt-6-luna", fallbacks: [] },
             },
           },
+          plugins: {
+            allow: ["clawrouter"],
+            entries: { clawrouter: { enabled: true } },
+            slots: { memory: "none" },
+          },
         },
-        plugins: {
-          allow: ["clawrouter"],
-          entries: { clawrouter: { enabled: true } },
-          slots: { memory: "none" },
-        },
-      };
+      );
       await state.writeConfig(cfg);
       const settingsBefore = await readFile(state.configPath, "utf8");
       await using lease = await acquireAgentRunPreparedModelRuntime({
@@ -171,63 +172,46 @@ it("prepares granted Luna chat and Decisions without leaking grants across crede
           agentDir: state.agentDir(),
           preparedModelRuntime: runtime,
         });
-      // v2026.10.7 (157d8c2bc3ea) persisted this generated-catalog shape without
-      // inference. Keep its rows/settings readable, but do not invent a chat grant
-      // until the normal credential-scoped discovery refresh supplies one.
-      const retainedAuth = AuthStorage.inMemory({});
-      const retainedRegistry = ModelRegistry.create(retainedAuth, "captured:retained-clawrouter", {
-        config: cfg,
-        modelsJsonContents: null,
-        pluginMetadataSnapshot: lease.snapshot.metadataSnapshot,
-        pluginCatalogs: [
-          {
-            pluginId: "clawrouter",
-            contents: JSON.stringify({
-              generatedBy: "openclaw-plugin-model-catalog-v1",
-              providers: {
-                clawrouter: {
-                  baseUrl,
-                  api: "openai-responses",
-                  models: [
-                    completionModelDefinition({
-                      id: modelId,
-                      name: "OpenAI · gpt-6-luna",
-                      api: "openai-responses",
-                      baseUrl,
-                      contextWindow: 200_000,
-                      maxTokens: 32_768,
-                      params: { clawrouterRoute: { api: "openai-responses", baseUrl } },
-                    }),
-                  ],
-                },
-              },
-            }),
+      const metadata = lease.snapshot.metadataSnapshot;
+      const capture = (config: OpenClawConfig, catalog: PersistedPluginModelCatalog) => {
+        const authStorage = AuthStorage.inMemory();
+        const modelRegistry = ModelRegistry.create(authStorage, "captured:clawrouter", {
+          config,
+          modelsJsonContents: null,
+          pluginMetadataSnapshot: metadata,
+          pluginCatalogs: [catalog],
+        });
+        const { modelCatalog } = prepareCapturedRuntimeFacts({
+          agentFacts: {
+            input: { config },
+            configuredModelRefs: [{ provider: "clawrouter", modelId }],
           },
-        ],
-      });
-      expect(retainedRegistry.find("clawrouter", modelId)).toMatchObject({
+          workspaceFacts: { pluginMetadataSnapshot: metadata },
+          templateModelRegistry: modelRegistry,
+          configuredRuntimeModels: [],
+        });
+        return {
+          ...lease.snapshot,
+          config,
+          modelCatalog,
+          createStores: () => ({ authStorage, modelRegistry }),
+        };
+      };
+      // v2026.10.7 (157d8c2bc3ea) persisted this shape without inference or an account binding.
+      const legacyModel = completionModelDefinition({
         id: modelId,
+        name: "OpenAI · gpt-6-luna",
+        ...routeConfig,
         contextWindow: 200_000,
         maxTokens: 32_768,
+        params: { clawrouterRoute: routeConfig },
       });
-      const retained = prepareCapturedRuntimeFacts({
-        agentFacts: {
-          input: { config: cfg },
-          configuredModelRefs: [{ provider: "clawrouter", modelId }],
-        },
-        workspaceFacts: {
-          pluginMetadataSnapshot: lease.snapshot.metadataSnapshot,
-        },
-        templateModelRegistry: retainedRegistry,
-        configuredRuntimeModels: [],
+      const retained = capture(cfg, {
+        pluginId: "clawrouter",
+        contents: catalogBytes({ clawrouter: { ...routeConfig, models: [legacyModel] } }),
       });
-      await expect(
-        prepare({
-          ...lease.snapshot,
-          modelCatalog: retained.modelCatalog,
-          createStores: () => ({ authStorage: retainedAuth, modelRegistry: retainedRegistry }),
-        }),
-      ).rejects.toMatchObject(unsupported);
+      expect(retained.createStores().modelRegistry.find("clawrouter", modelId)).toBeUndefined();
+      await expect(prepare(retained)).rejects.toMatchObject(unsupported);
       expect(fetched).toEqual([]);
       for (const { key, route } of [
         { key: "synthetic-granted" },
@@ -237,22 +221,18 @@ it("prepares granted Luna chat and Decisions without leaking grants across crede
         { key: "synthetic-granted", route: { api: "openai-completions" as const } },
         { key: "synthetic-granted", route: { baseUrl: "https://clawrouter.openclaw.ai" } },
       ]) {
-        const config: OpenClawConfig = route
-          ? {
-              ...cfg,
-              models: {
-                providers: {
-                  clawrouter: {
-                    baseUrl,
-                    api: "openai-responses",
-                    apiKey: key,
-                    models: [modelId, chatModelId].map((id) =>
-                      completionModelDefinition({ id, ...route }),
-                    ),
-                  },
-                },
+        const config = route
+          ? completionConfig(
+              "clawrouter",
+              {
+                ...routeConfig,
+                apiKey: key,
+                models: [modelId, chatModelId].map((id) =>
+                  completionModelDefinition({ id, ...route }),
+                ),
               },
-            }
+              cfg,
+            )
           : cfg;
         const auth = {
           apiKey: key,
@@ -271,48 +251,25 @@ it("prepares granted Luna chat and Decisions without leaking grants across crede
         });
         const discovered = normalizePluginDiscoveryResult({ provider, result });
         expect(discovered.clawrouter?.models).toHaveLength(key === "synthetic-granted" ? 2 : 0);
-        const contents = stripPluginModelCatalogCredentials(
-          JSON.stringify({
-            generatedBy: "openclaw-plugin-model-catalog-v1",
-            providers: discovered,
-          }),
+        const contents = expectDefined(
+          stripPluginModelCatalogCredentials(catalogBytes(discovered)),
+          "generated fixture catalog",
         );
-        if (contents === null) {
-          throw new Error("Invalid generated fixture catalog");
-        }
-        const authStorage = AuthStorage.inMemory({});
-        const registry = ModelRegistry.create(authStorage, "captured:clawrouter", {
+        const runtime = capture(
           config,
-          pluginMetadataSnapshot: lease.snapshot.metadataSnapshot,
-          modelsJsonContents: null,
-          pluginCatalogs: [{ pluginId: "clawrouter", contents }],
-        });
-        const captured = prepareCapturedRuntimeFacts({
-          agentFacts: {
-            input: { config },
-            configuredModelRefs: [{ provider: "clawrouter", modelId }],
-          },
-          workspaceFacts: {
-            pluginMetadataSnapshot: lease.snapshot.metadataSnapshot,
-          },
-          templateModelRegistry: registry,
-          configuredRuntimeModels: [],
-        }).modelCatalog;
+          new LivePluginModelCatalog("clawrouter", contents, ["clawrouter"]),
+        );
+        const captured = runtime.modelCatalog;
         const refreshed = await buildPreparedModelCatalogSnapshot({
           config,
           agentDir: state.agentDir(),
           authCredentials: {},
-          models: registry.getAll(),
-          metadataSnapshot: lease.snapshot.metadataSnapshot,
+          models: runtime.createStores().modelRegistry.getAll(),
+          metadataSnapshot: metadata,
           includeProviderPluginAugmentation: false,
         });
         for (const catalog of [captured, refreshed]) {
-          const snapshot = {
-            ...lease.snapshot,
-            config,
-            modelCatalog: catalog,
-            createStores: () => ({ authStorage, modelRegistry: registry }),
-          };
+          const snapshot = { ...runtime, modelCatalog: catalog };
           const preparing = prepare(snapshot, config);
           if (key === "synthetic-granted" && !route) {
             const prepared = await preparing;

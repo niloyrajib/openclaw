@@ -29,8 +29,10 @@ import {
   createTestGatewayScheduler,
 } from "../test-utils/gateway-scheduler-clock.js";
 import { modelDefinition, providerConfig } from "./model-auth.fixtures.test-support.js";
+import { snapshot } from "./model-catalog-fixtures.test-support.js";
 import {
   applyRemoteModelCatalogUpdate,
+  getPreparedModelRuntimeSnapshot,
   loadPublishedGatewayReplyDispatchRuntime,
   refreshPreparedModelRuntimeSnapshots as refresh,
   type PreparedModelRuntimeLease,
@@ -85,7 +87,7 @@ async function startGateway() {
           name: model.name ?? model.id,
         })),
     );
-    return { entries, routeVariants: entries };
+    return snapshot(entries);
   });
   await refresh(config, {
     allowGatewaySubagentBinding: true,
@@ -119,6 +121,56 @@ async function replyDispatchAgent() {
 afterEach(() => setRemoteModelCatalogOverlaySourcesForTest());
 
 describe("catalog source change on a running Gateway", () => {
+  it.each(["merge", "replace"] as const)(
+    "reloads only newly discoverable inline-key inventory in %s mode",
+    async (mode) => {
+      mocks.configuredAgentIds = ["pro"];
+      mocks.authStorage.getAll.mockReturnValue({
+        unresolved: { type: "api_key", key: "openclaw-secret-ref-configured" },
+      });
+      const configWithKey = (apiKey?: string): OpenClawConfig => ({
+        agents: { entries: { pro: {} }, defaults: { model: "selected/default" } },
+        models: {
+          mode,
+          providers: {
+            added: {
+              baseUrl: "https://added.invalid",
+              models: [modelDefinition("declared", { reasoning: false })],
+              apiKey,
+            },
+          },
+        },
+      });
+      const worker = mocks.runPreparedModelCatalogWorker;
+      const row = { provider: "selected", id: "default", name: "Default" };
+      const declared = { provider: "added", id: "declared", name: "Declared" };
+      const discovered = { provider: "added", id: "discovered", name: "Discovered" };
+      worker.mockImplementation(async (ids) => {
+        const entries = ids?.includes("added") ? [declared, discovered] : [row, declared];
+        return snapshot(entries);
+      });
+      const publish = async (cfg: OpenClawConfig) => {
+        await refresh(cfg, { gatewayLifecycle: true, catalogMode: "static" });
+        return getPreparedModelRuntimeSnapshot(fixture.agentInput("pro", cfg))!;
+      };
+      const cold = await publish(configWithKey());
+      await vi.waitFor(() =>
+        expect(cold.readFullModelCatalog!()?.entries).toContainEqual(expect.objectContaining(row)),
+      );
+      const warm = await publish(configWithKey("fixture-inline-key"));
+      await warm.loadFullModelCatalog!({ changedOnly: true });
+      await warm.loadFullModelCatalog!();
+      expect(
+        warm.readFullModelCatalog!()?.entries.some(
+          (e) => e.provider === "added" && e.id === "discovered",
+        ),
+      ).toBe(mode === "merge");
+      expect(worker.mock.calls).toEqual(
+        mode === "merge" ? [[undefined], [["added"]]] : [[undefined]],
+      );
+    },
+  );
+
   const mirror = "https://catalog-mirror.example.test/models/v3/catalog.json";
   const changed: OpenClawConfig = {
     ...config,
@@ -131,9 +183,9 @@ describe("catalog source change on a running Gateway", () => {
     // Like the metadata loader, a snapshot belongs to the plugin inventory that read it.
     const metadata = await pluginMetadata.resolvePluginMetadataSnapshotAsync({ config });
     vi.spyOn(pluginMetadata, "resolvePluginMetadataSnapshotAsync").mockImplementation(async () => {
-      const snapshot = { ...metadata };
-      bindPluginMetadataSnapshotCache(snapshot, getPluginCache());
-      return snapshot;
+      const inventoryMetadata = { ...metadata };
+      bindPluginMetadataSnapshotCache(inventoryMetadata, getPluginCache());
+      return inventoryMetadata;
     });
     let current = config;
     vi.spyOn(remoteRefresh, "refreshRemoteModelCatalog").mockImplementation(async () => ({
@@ -168,71 +220,48 @@ describe("catalog source change on a running Gateway", () => {
     return {
       clock,
       adoption: (index: number) => adoptions[index],
-      endOperation: async () => await retirePluginCache(operation),
-      stop: async () => {
+      endOperation: () => retirePluginCache(operation),
+      [Symbol.asyncDispose]: async () => {
         await check.stop();
         await lifecycle.stop();
       },
     };
   }
 
-  it("adopts when the reload operation ends during the build", async () => {
-    const gateway = await changeSourceDuringReload();
-    try {
-      const held = holdPricing();
-      const check = gateway.clock.advanceBy(0);
-      await held.entered;
-      await gateway.endOperation();
-      held.release();
-      await check;
-
+  it.each(["before", "during"])(
+    "adopts when the operation ends %s the catalog build",
+    async (timing) => {
+      await using gateway = await changeSourceDuringReload();
+      if (timing === "before") {
+        await gateway.endOperation();
+        await gateway.clock.advanceBy(0);
+      } else {
+        const held = holdPricing();
+        const check = gateway.clock.advanceBy(0);
+        try {
+          await held.entered;
+          await gateway.endOperation();
+        } finally {
+          held.release();
+        }
+        await check;
+      }
       expect(await gateway.adoption(1)).toBe("published");
       expect(captureRemoteModelCatalogStartupSnapshot()?.generatedAt).toBe(300);
-    } finally {
-      await gateway.stop();
-    }
-  });
+    },
+  );
 
-  it("adopts when the reload operation ended before the check ran", async () => {
-    const gateway = await changeSourceDuringReload();
-    try {
-      await gateway.endOperation();
-      await gateway.clock.advanceBy(0);
+  it("keeps reply dispatch published before and after the next scheduled check", async () => {
+    await using gateway = await changeSourceDuringReload();
+    await gateway.clock.advanceBy(0);
+    expect(await gateway.adoption(1)).toBe("published");
+    await gateway.endOperation();
+    expect(await replyDispatchAgent()).toBe("default");
 
-      expect(await gateway.adoption(1)).toBe("published");
-      expect(captureRemoteModelCatalogStartupSnapshot()?.generatedAt).toBe(300);
-    } finally {
-      await gateway.stop();
-    }
-  });
-
-  it("keeps reply dispatch published after the reload operation ends", async () => {
-    const gateway = await changeSourceDuringReload();
-    try {
-      await gateway.clock.advanceBy(0);
-      expect(await gateway.adoption(1)).toBe("published");
-      await gateway.endOperation();
-
-      expect(await replyDispatchAgent()).toBe("default");
-    } finally {
-      await gateway.stop();
-    }
-  });
-
-  it("keeps later scheduled checks working after the reload operation ends", async () => {
-    const gateway = await changeSourceDuringReload();
-    try {
-      await gateway.clock.advanceBy(0);
-      expect(await gateway.adoption(1)).toBe("published");
-      await gateway.endOperation();
-
-      stored.mockReturnValue(bundle(400, mirror));
-      await gateway.clock.advanceBy(remoteRefresh.REMOTE_MODEL_CATALOG_TTL_MS);
-      expect(await gateway.adoption(2)).toBe("published");
-      expect(captureRemoteModelCatalogStartupSnapshot()?.generatedAt).toBe(400);
-      expect(await replyDispatchAgent()).toBe("default");
-    } finally {
-      await gateway.stop();
-    }
+    stored.mockReturnValue(bundle(400, mirror));
+    await gateway.clock.advanceBy(remoteRefresh.REMOTE_MODEL_CATALOG_TTL_MS);
+    expect(await gateway.adoption(2)).toBe("published");
+    expect(captureRemoteModelCatalogStartupSnapshot()?.generatedAt).toBe(400);
+    expect(await replyDispatchAgent()).toBe("default");
   });
 });

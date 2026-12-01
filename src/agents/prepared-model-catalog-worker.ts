@@ -34,6 +34,7 @@ import { captureTemplateInstallSchemaVersionFacts } from "../templates/provenanc
 import { cloneAuthProfileStore } from "./auth-profiles/clone.js";
 import { getPreparedSharedAuthStoreOwnership } from "./auth-profiles/path-resolve.js";
 import { PREPARED_MODEL_CATALOG_WORKER_TIMEOUT_MS } from "./model-catalog-timeouts.js";
+import { capturedCatalogEntrypointIdentity } from "./plugin-model-catalog-entrypoint.js";
 import { preparePluginModelCatalogSave } from "./plugin-model-catalog-save.js";
 import { prepareModelCatalogWorkerContext } from "./prepared-model-catalog-fingerprints.js";
 import {
@@ -302,6 +303,16 @@ export function createPreparedModelCatalogWorkerInput(params: {
     params.pluginMetadataSnapshot;
   const cache = getPluginMetadataSnapshotCache(params.pluginMetadataSnapshot);
   const index = overlayPluginNativeAdmissions(pluginMetadataSnapshot.index, cache);
+  const catalogEntrypointIdentities: Record<string, string> = {};
+  for (const plugin of pluginMetadataSnapshot.manifestRegistry.plugins) {
+    if (plugin.origin === "bundled") {
+      continue;
+    }
+    const identity = capturedCatalogEntrypointIdentity(plugin, cache);
+    if (identity) {
+      catalogEntrypointIdentities[plugin.id] = identity;
+    }
+  }
   const sharedAuthStoreOwnership = getPreparedSharedAuthStoreOwnership(params.agentFacts.env);
   return {
     remoteCatalog: captureRemoteModelCatalogSnapshot(),
@@ -325,6 +336,7 @@ export function createPreparedModelCatalogWorkerInput(params: {
     ),
     pluginMetadataSnapshot: {
       ...pluginMetadataSnapshot,
+      catalogEntrypointIdentities,
       index,
       registryIndex:
         pluginMetadataSnapshot.registryIndex === pluginMetadataSnapshot.index
@@ -344,6 +356,7 @@ type PreparedModelCatalogWorker = Readonly<{
     refresh?: boolean,
   ) => Promise<
     Pick<PreparedModelRuntimeCatalogFacts, "modelCatalog" | "configuredRuntimeModels"> & {
+      searchedProviderIds: readonly string[];
       runtimeModels: Map<string, Model[]>;
       providerExpiries: Map<string, number>;
     }
@@ -658,13 +671,18 @@ export function createPreparedModelCatalogWorker(
       const { input, env } = params.agentFacts;
       const saveCatalogs = input.readOnly
         ? undefined
-        : await preparePluginModelCatalogSave(input.agentDir, env);
+        : await preparePluginModelCatalogSave(
+            input.agentDir,
+            env,
+            workerInput.sourceConfigForSecrets,
+            metadataSnapshot,
+          );
       const message = await request({ kind: "catalog", providerIds, refresh }, onRecovery);
       if (message.kind !== "catalog") {
         throw new Error("prepared model catalog worker returned an auth refresh result");
       }
-      if (saveCatalogs) {
-        await saveCatalogs(message.pluginCatalogs);
+      if (saveCatalogs && message.pluginCatalogWrites) {
+        await saveCatalogs(message.pluginCatalogWrites, input.config.models?.mode !== "replace");
         assertCurrent();
       }
       const modelCatalog = markPreparedModelCatalogFull(message.snapshot);
@@ -676,6 +694,7 @@ export function createPreparedModelCatalogWorker(
       });
       return {
         modelCatalog,
+        searchedProviderIds: message.searchedProviderIds,
         configuredRuntimeModels: message.configuredRuntimeModels,
         runtimeModels: message.runtimeModels,
         providerExpiries: message.providerExpiries,

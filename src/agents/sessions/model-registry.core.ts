@@ -10,8 +10,6 @@ import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { warnPluginSdkDeprecation } from "../../plugins/sdk-deprecation.js";
 import { normalizeOptionalSecretInput } from "../../utils/normalize-secret-input.js";
 import { sanitizeModelHeaders } from "../embedded-agent-runner/model.inline-provider.js";
-import { hasUsableCustomProviderApiKey } from "../model-auth-provider-config.js";
-import { resolveManagedSecretRefRuntimeProviderAuth } from "../model-auth-runtime-config.js";
 import { parseModelCatalogJson } from "../model-catalog-json.js";
 import { resolveModelPluginMetadataSnapshot } from "../model-discovery-context.js";
 import {
@@ -21,6 +19,7 @@ import {
   validateProviderModels,
 } from "../models-config.merge.js";
 import { materializeConfiguredProviderCatalogModels } from "../models-config.providers.catalog.js";
+import { LivePluginModelCatalog } from "../plugin-model-catalog-listings.js";
 import {
   isGeneratedPluginModelCatalog,
   inspectLegacyPluginModelCatalogs,
@@ -29,12 +28,17 @@ import {
   type PluginModelCatalogMetadataSnapshot,
 } from "../plugin-model-catalog.js";
 import { getAuthStorageOAuthProviderRegistry } from "./auth-storage-oauth-registry.js";
+import {
+  authStorageCatalogReaders,
+  type AuthStorageCatalogSnapshot,
+} from "./auth-storage-projection.js";
 import type { AuthStatus, AuthStorage } from "./auth-storage.core.js";
 import {
   scopeModelProviderRequestConfig,
   resolveModelRegistryRequestAuth,
   hasModelRegistryConfiguredAuth,
   resolveModelRegistryProviderApiKey,
+  resolveModelRegistryProviderAuthStatus,
 } from "./model-registry-request-auth.js";
 import {
   createRegistryRuntimeModel,
@@ -113,10 +117,7 @@ export class ModelRegistry {
   private includePluginCatalogs = true;
   private baseCatalogSnapshot: ModelRegistryCatalogSnapshot | undefined;
   private sourceSnapshot: ModelRegistryCatalogSnapshot | undefined;
-  private modelScope?: {
-    source: Model[];
-    index: number;
-  };
+  private modelScope?: { source: Model[]; index: number };
 
   private constructor(
     authStorage: AuthStorage,
@@ -163,6 +164,7 @@ export class ModelRegistry {
     this.staticProviderConfigs = options.staticProviderConfigs;
     this.pluginMetadataSnapshot = resolveModelPluginMetadataSnapshot({
       config: this.config,
+      env: authStorageCatalogReaders.get(authStorage)?.env,
       ...(options.pluginMetadataSnapshot
         ? { pluginMetadataSnapshot: options.pluginMetadataSnapshot }
         : {}),
@@ -224,7 +226,7 @@ export class ModelRegistry {
   ): Promise<ModelRegistry> {
     const prepared =
       options.pluginCatalogs === undefined && options.includePluginCatalogs !== false
-        ? await readModelRegistryPluginCatalogs(modelsJsonPath, options)
+        ? await readModelRegistryPluginCatalogs(authStorage, modelsJsonPath, options)
         : undefined;
     return new ModelRegistry(authStorage, modelsJsonPath, options, undefined, prepared);
   }
@@ -280,10 +282,14 @@ export class ModelRegistry {
 
   async refreshAsync(): Promise<void> {
     if (this.reloadPluginCatalogs && this.modelsJsonPath) {
-      const prepared = await readModelRegistryPluginCatalogs(this.modelsJsonPath, {
-        config: this.config,
-        modelsJsonContents: this.modelsJsonContents,
-      });
+      const prepared = await readModelRegistryPluginCatalogs(
+        this.authStorage,
+        this.modelsJsonPath,
+        {
+          config: this.config,
+          modelsJsonContents: this.modelsJsonContents,
+        },
+      );
       this.pluginCatalogs = prepared.catalogs;
       this.pluginCatalogReadError = prepared.error;
     }
@@ -448,11 +454,19 @@ export class ModelRegistry {
   ): CustomModelsResult {
     let providers: RegistryProviderSources = {};
     const errors: string[] = [];
+    const catalogAuth = pluginCatalogs.length
+      ? authStorageCatalogReaders.get(this.authStorage)?.read()
+      : undefined;
     for (const pluginCatalog of pluginCatalogs) {
       const result = this.loadCustomModels(
         `sqlite:plugin-model-catalog/${pluginCatalog.pluginId}`,
         {
           catalogPluginId: pluginCatalog.pluginId,
+          catalogAuth,
+          liveProviderIds:
+            pluginCatalog instanceof LivePluginModelCatalog
+              ? pluginCatalog.liveProviderIds
+              : undefined,
           contents: pluginCatalog.contents,
           includePluginCatalogs: false,
           requireGeneratedCatalog: true,
@@ -470,6 +484,8 @@ export class ModelRegistry {
     modelsJsonPath: string,
     options: {
       catalogPluginId?: string;
+      catalogAuth?: AuthStorageCatalogSnapshot;
+      liveProviderIds?: readonly string[];
       contents?: string;
       includePluginCatalogs?: boolean;
       requireGeneratedCatalog?: boolean;
@@ -505,14 +521,10 @@ export class ModelRegistry {
         options.requireGeneratedCatalog === true
           ? readGeneratedPluginModelCatalogProviders({
               catalogPluginId: options.catalogPluginId,
+              liveProviderIds: options.liveProviderIds,
+              hasAuth: (provider) => this.authStorage.hasAuth(normalizeProviderId(provider)),
+              ...options.catalogAuth,
               config: this.config,
-              isProviderAvailable: (providerId) =>
-                this.authStorage.hasAuth(normalizeProviderId(providerId)) ||
-                hasUsableCustomProviderApiKey(this.config, providerId) ||
-                resolveManagedSecretRefRuntimeProviderAuth({
-                  cfg: this.config,
-                  provider: providerId,
-                }) !== undefined,
               parsedCatalog: parsed,
               pluginMetadataSnapshot: this.pluginMetadataSnapshot,
               providers: parsed.providers,
@@ -660,30 +672,11 @@ export class ModelRegistry {
    * This intentionally does not execute command-backed config values.
    */
   getProviderAuthStatus(provider: string): AuthStatus {
-    const providerRequestConfig = this.providerRequestConfigs.get(provider);
-    if (providerRequestConfig?.auth === "aws-sdk") {
-      return { configured: true, source: "models_json_key", label: providerRequestConfig.auth };
-    }
-
-    const authStatus = this.authStorage.getAuthStatus(provider);
-    if (authStatus.source) {
-      return authStatus;
-    }
-
-    const providerApiKey = providerRequestConfig?.apiKey;
-    if (!providerApiKey) {
-      return authStatus;
-    }
-
-    if (providerApiKey.startsWith("!")) {
-      return { configured: true, source: "models_json_command" };
-    }
-
-    if (process.env[providerApiKey]) {
-      return { configured: true, source: "environment", label: providerApiKey };
-    }
-
-    return { configured: true, source: "models_json_key" };
+    return resolveModelRegistryProviderAuthStatus(
+      provider,
+      this.providerRequestConfigs.get(provider),
+      this.authStorage,
+    );
   }
 
   getProviderDisplayName(provider: string): string {

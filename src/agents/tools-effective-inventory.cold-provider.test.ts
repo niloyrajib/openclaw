@@ -49,17 +49,18 @@ import { catalogTool } from "./agent-bundle-mcp-fixture.test-support.js";
 import { resolveModelAsync } from "./embedded-agent-runner/model.js";
 import * as modelCatalog from "./model-catalog.js";
 import {
-  encodePluginModelCatalogRelativePath,
-  PLUGIN_MODEL_CATALOG_GENERATED_BY,
-  replacePersistedPluginModelCatalogs,
-} from "./plugin-model-catalog.js";
-import {
   acquireReadOnlyPreparedModelRuntime,
   markPreparedModelRuntimeSnapshotsStale,
 } from "./prepared-model-runtime.js";
 import { closePreparedModelRuntimeSnapshots } from "./prepared-model-runtime.lifecycle.js";
 import { resetPreparedModelRuntimeSnapshotsForTest } from "./prepared-model-runtime.test-support.js";
 import { loadAgentRuntimePluginRegistryHandle } from "./runtime-plugins.js";
+import {
+  boundCatalog,
+  catalogAuth,
+  persistCatalogs,
+  providerConfig,
+} from "./sessions/model-registry.test-support.js";
 import { acquireEffectiveToolInventoryRuntimeModelContext } from "./tools-effective-inventory.js";
 import type { EffectiveToolInventoryResult } from "./tools-effective-inventory.types.js";
 import type { AnyAgentTool } from "./tools/common.js";
@@ -399,28 +400,24 @@ async function selectPersistedModel(fixture: ReturnType<typeof createFixture>) {
     defaults: { model: { primary: "other/configured" }, workspace: fixture.input.workspaceDir },
   };
   fixture.inventoryParams.modelId = persistedId;
-  await replacePersistedPluginModelCatalogs({
-    agentDir: fixture.input.agentDir,
-    pluginCatalogWrites: {
-      [encodePluginModelCatalogRelativePath(pluginId)]: JSON.stringify({
-        generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY,
-        providers: {
-          [provider]: {
-            api: "openai-completions",
-            baseUrl: "https://inventory.invalid/v1",
-            models: [{ id: persistedId, name: "Persisted session model" }],
-          },
-        },
-      }),
-    },
+  const account = catalogAuth("cold-inventory-account-key", provider);
+  await fixture.state.writeAuthProfiles(account.authStore);
+  const row = providerConfig([{ id: persistedId, name: "Persisted session model" }], {
+    baseUrl: "https://inventory.invalid/v1",
   });
+  await persistCatalogs(
+    fixture.input.agentDir,
+    boundCatalog(provider, pluginId, row, {
+      config: fixture.config,
+      env: process.env,
+      ...account,
+      metadata: resolvePluginMetadataSnapshot(fixture.input),
+    }),
+  );
 }
 
 function pickerIds(fixture: ReturnType<typeof createFixture>) {
-  const snapshot = resolvePluginMetadataSnapshot({
-    config: fixture.config,
-    workspaceDir: fixture.input.workspaceDir,
-  });
+  const snapshot = resolvePluginMetadataSnapshot(fixture.input);
   return planEffectiveModelCatalogRows({
     registry: snapshot.manifestRegistry,
     config: fixture.config,
@@ -601,10 +598,7 @@ it("joins cancelled preparation before replacing its database", async ({ signal 
   await withColdFixture(async (fixture) => {
     const input = fixture.runtimeInput;
     const gate = await fixture.pausePreparation();
-    const metadata = resolvePluginMetadataSnapshot({
-      config: fixture.config,
-      workspaceDir: input.workspaceDir,
-    });
+    const metadata = resolvePluginMetadataSnapshot(input);
     expect(metadata.registryDiagnostics).toEqual([]);
     expect(
       metadata.index.plugins.find((plugin) => plugin.pluginId === pluginId)?.syntheticAuthRefs,

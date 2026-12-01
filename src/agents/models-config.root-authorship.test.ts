@@ -5,6 +5,8 @@ import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
 import type { ModelProviderConfig } from "../config/types.models.js";
 import * as privateFileStoreRuntime from "../infra/private-file-store.js";
 import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
+import type { ProviderCatalogOutcome } from "../plugins/provider-catalog.types.js";
+import * as policyArtifacts from "../plugins/provider-public-artifacts.js";
 import type { ProviderPlugin } from "../plugins/types.js";
 import {
   createOpenClawTestState,
@@ -16,10 +18,14 @@ import {
   modelDefinition,
   providerEntry,
 } from "./model-auth.fixtures.test-support.js";
+import { catalogWrites, generatedCatalog } from "./models-config-state.test-support.js";
 import {
   prepareImplicitProviderStaticCatalog,
   resolveImplicitProviders,
 } from "./models-config.providers.implicit.js";
+import { projectPluginModelCatalogProvider } from "./plugin-model-catalog-inventory.js";
+import { AuthStorage } from "./sessions/auth-storage.js";
+import { ModelRegistry } from "./sessions/model-registry.js";
 
 const { discoverProviders } = vi.hoisted(() => ({ discoverProviders: vi.fn() }));
 vi.mock("../plugins/provider-discovery.js", async (importOriginal) => ({
@@ -31,7 +37,6 @@ import { planOpenClawModelsJsonSourceWithInput as planSource } from "./models-co
 import { ensureOpenClawModelsJson as ensureModels } from "./models-config.js";
 import {
   loadPersistedPluginModelCatalogsReadOnly,
-  PLUGIN_MODEL_CATALOG_GENERATED_BY,
   replacePersistedPluginModelCatalogs,
 } from "./plugin-model-catalog.js";
 
@@ -69,8 +74,19 @@ let metadata: ReturnType<typeof createMetadata>;
 let agentDir: string;
 let rootPath: string;
 const context = () => ({ env: state.env, pluginMetadataSnapshot: metadata });
-const ensureConfigured = () =>
-  ensureModels({ models: { providers: { configured: native } } }, agentDir, context());
+const configured = configForProviders({ configured: native });
+const ensureConfigured = () => ensureModels(configured, agentDir, context());
+const seedCatalogs = (catalogs: Record<string, string>, env?: NodeJS.ProcessEnv) =>
+  replacePersistedPluginModelCatalogs({
+    agentDir,
+    env,
+    pluginCatalogWrites: catalogWrites(catalogs),
+  });
+function generatedOwner(plan: Awaited<ReturnType<typeof planSource>>) {
+  const generated = plan.pluginCatalogs.find(({ pluginId }) => pluginId === catalogOwner.id);
+  assert(generated, "The producing plugin must retain its generated catalog");
+  return generated;
+}
 beforeEach(async () => {
   clearRuntimeAuthProfileStoreSnapshots();
   state = await createOpenClawTestState({ label: "manual-root-catalog" });
@@ -130,6 +146,56 @@ it("preserves manual catalog bytes when the existing file cannot be read", async
   expect(await fs.readFile(rootPath)).toEqual(originalBytes);
 });
 
+it("withdraws only the successful empty listing from the saved catalog", async () => {
+  const familyProviderIds = ["local", "offline", "skipped", "other-account", "outside"];
+  const saved = { ...native, models: [modelDefinition("shared")] };
+  const oldProviders = Object.fromEntries(familyProviderIds.map((id) => [id, saved]));
+  const fingerprints = Object.fromEntries(familyProviderIds.map((id) => [id, id]));
+  const otherOwner = generatedCatalog({ foreign: saved }, { foreign: "foreign" });
+  await seedCatalogs(
+    { family: generatedCatalog(oldProviders, fingerprints), foreign: otherOwner },
+    state.env,
+  );
+  const outcomes: ProviderCatalogOutcome[] = [
+    {
+      provider: "local",
+      status: "ready",
+      modelIdCatalog: { baseUrl: saved.baseUrl, modelIds: [] },
+    },
+    { provider: "offline", status: "unavailable" },
+    { provider: "other-account", profileId: "a", status: "ready", listedModelIds: [] },
+    { provider: "other-account", profileId: "b", status: "ready", listedModelIds: ["shared"] },
+    { provider: "outside", status: "ready", listedModelIds: [] },
+    { provider: "foreign", status: "ready", listedModelIds: [] },
+  ];
+  discoverProviders.mockResolvedValue([
+    {
+      id: "local",
+      label: "local",
+      auth: [],
+      pluginId: "family",
+      catalog: { order: "simple", run: async () => ({ providers: {}, outcomes }) },
+    } satisfies ProviderPlugin,
+  ]);
+  await ensureModels({}, agentDir, {
+    env: state.env,
+    pluginMetadataSnapshot: createPluginMetadataSnapshotFixture({
+      plugins: [
+        { id: "family", providers: familyProviderIds },
+        { id: "foreign", providers: ["foreign"] },
+      ],
+    }),
+    providerDiscoveryProviderIds: familyProviderIds.filter((id) => id !== "outside"),
+  });
+  const disk = loadPersistedPluginModelCatalogsReadOnly(agentDir);
+  const family = JSON.parse(disk.find(({ pluginId }) => pluginId === "family")!.contents);
+  expect(family.providers).toEqual({ ...oldProviders, local: { models: [] } });
+  expect(family.listingFingerprints).toEqual(
+    Object.fromEntries(familyProviderIds.slice(1).map((id) => [id, id])),
+  );
+  expect(disk.find(({ pluginId }) => pluginId === "foreign")?.contents).toBe(otherOwner);
+});
+
 it("keeps manual, implicit, and generated ids literal across replanning", async () => {
   const modelIds = ["latest", "middle"];
   const models = modelIds.map((id) => ({ ...native.models[0]!, id, name: id }));
@@ -145,25 +211,15 @@ it("keeps manual, implicit, and generated ids literal across replanning", async 
     providers: { fixture: manual, "auth-only": { apiKey: "auth-only-key", models: [] } },
   };
   let rootContents = JSON.stringify(root);
-  let pluginContents = JSON.stringify({
-    generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY,
-    providers: {
-      fixture: {
-        ...native,
-        baseUrl: "https://persisted.example/v1",
-        apiKey: "persisted-plugin-key",
-      },
-      "cached-fixture": { ...native, models },
-    },
+  let pluginContents = generatedCatalog({
+    fixture: { ...native, baseUrl: "https://persisted.example/v1", apiKey: "persisted-plugin-key" },
+    "cached-fixture": { ...native, models },
   });
 
   for (let pass = 0; pass < 3; pass++) {
     // Each pass starts from the prior planned generation, installed only by this fixture.
     await fs.writeFile(rootPath, rootContents);
-    await replacePersistedPluginModelCatalogs({
-      agentDir,
-      pluginCatalogWrites: { "plugins/catalog-owner/catalog.json": pluginContents },
-    });
+    await seedCatalogs({ [catalogOwner.id]: pluginContents });
     const persistedCatalogs = loadPersistedPluginModelCatalogsReadOnly(agentDir);
     const planned = await planSource({}, agentDir, {
       ...context(),
@@ -176,15 +232,12 @@ it("keeps manual, implicit, and generated ids literal across replanning", async 
     expect(plannedRoot).toEqual(root);
     expect(ids(plannedRoot.providers.fixture)).toEqual(["manual-model", ...modelIds]);
     expect(planned.pluginCatalogs).toHaveLength(1);
-    const generated = planned.pluginCatalogs.find(({ pluginId }) => pluginId === "catalog-owner");
-    assert(generated, "The refreshed plugin catalog must remain independently generated");
+    const generated = generatedOwner(planned);
     const generatedProviders = JSON.parse(generated.contents).providers;
-    expect(generatedProviders.fixture).toMatchObject({
-      baseUrl: "https://persisted.example/v1",
-      apiKey: "persisted-plugin-key",
-    });
+    expect(generatedProviders.fixture.baseUrl).toBe(native.baseUrl);
+    expect(generated.contents).not.toContain("persisted-plugin-key");
     expect(ids(generatedProviders.fixture)).toEqual(["native-model", ...modelIds]);
-    expect(ids(generatedProviders["cached-fixture"])).toEqual(modelIds);
+    expect(generatedProviders["cached-fixture"]).toBeUndefined();
     expect(await fs.readFile(rootPath, "utf8")).toBe(rootContents);
     expect(loadPersistedPluginModelCatalogsReadOnly(agentDir)).toEqual(persistedCatalogs);
     rootContents = planned.modelsJsonContents;
@@ -200,12 +253,160 @@ it("keeps discovery output under an unowned hook alias out of the root catalog",
 
   assert(planned.modelsJsonContents, "The plan must write a root catalog");
   expect(JSON.parse(planned.modelsJsonContents)).toEqual({ providers: {} });
-  const generated = planned.pluginCatalogs.find(({ pluginId }) => pluginId === "catalog-owner");
-  assert(generated, "The producing plugin must own the discovery output");
+  const generated = generatedOwner(planned);
   expect(Object.keys(JSON.parse(generated.contents).providers).toSorted()).toEqual([
     "fixture",
     "fixture-alias",
   ]);
+});
+
+it("saves ClawRouter's native routes and account tiers alongside an uncacheable model", async () => {
+  const baseUrl = "https://router.example/v1";
+  const nativeUrl = baseUrl + "/native/vertex";
+  const privateUrl = nativeUrl + "/private/fixture-secret";
+  const route = {
+    api: "openai-responses" as const,
+    baseUrl,
+    serviceTiers: ["priority", "default"],
+    permittedServiceTiers: ["default"],
+  };
+  const bedrockUrl = baseUrl + "/proxy/aws-bedrock/nova_stream";
+  const routed = (
+    id: string,
+    api: NonNullable<ModelProviderConfig["api"]>,
+    endpoint: string,
+    facts: Record<string, unknown>,
+  ) =>
+    modelDefinition(id, {
+      api,
+      baseUrl: endpoint,
+      params: { clawrouterRoute: { api, baseUrl: endpoint, ...facts }, other: "fixture-secret" },
+    });
+  const provider = providerEntry(baseUrl, {
+    api: "openai-responses",
+    models: [
+      routed("openai/chat", route.api, baseUrl, { ...route, extra: "fixture-secret" }),
+      ...[
+        "vertex/opaque-catalog-id",
+        "vertex/pinned-api",
+        "vertex/pinned-url",
+        "vertex/pinned-headers",
+      ].map((id) =>
+        routed(id, "anthropic-messages", nativeUrl, {
+          catalogProviderId: "vertex",
+          upstreamModel: "chat",
+        }),
+      ),
+      ...["gemini-4", "gemini-4-argon"].map((upstreamModel) =>
+        routed(
+          "google/" + upstreamModel,
+          "google-generative-ai",
+          baseUrl + "/native/google-gemini/v1beta",
+          { catalogProviderId: "google-gemini", upstreamModel },
+        ),
+      ),
+      routed("aws-bedrock/amazon.nova-lite-v1:0", "bedrock-converse-stream", bedrockUrl, {
+        catalogProviderId: "aws-bedrock",
+        manifestEndpoint: "nova_stream",
+        upstreamModel: "amazon.nova-lite-v1:0",
+      }),
+      // The owner still describes the route's metadata. This opaque endpoint cannot go to disk.
+      routed("private", "anthropic-messages", privateUrl, { catalogProviderId: "vertex" }),
+    ],
+  });
+  discoverProviders.mockResolvedValue([
+    {
+      id: "clawrouter",
+      pluginId: "clawrouter",
+      label: "ClawRouter",
+      auth: [],
+      catalog: { order: "simple", run: async () => ({ provider }) },
+    } satisfies ProviderPlugin,
+  ]);
+  const pluginMetadataSnapshot = createPluginMetadataSnapshotFixture({
+    plugins: [
+      {
+        id: "clawrouter",
+        providers: ["clawrouter"],
+        rootDir: path.resolve("extensions/clawrouter"),
+      },
+    ],
+  });
+  const configuredProvider = providerEntry("https://router.example", {
+    api: "openai-responses",
+    models: [
+      modelDefinition("openai/chat", {
+        // The row inherits its API and carries request params authored for this installation.
+        baseUrl,
+        params: {
+          clawrouterRoute: {
+            ...route,
+            upstreamModel: "fixture-secret",
+            permittedServiceTiers: ["priority"],
+          },
+        },
+      }),
+      modelDefinition("vertex/opaque-catalog-id", { name: "My Vertex model" }),
+      modelDefinition("vertex/pinned-api", { api: "openai-responses" }),
+      modelDefinition("vertex/pinned-url", { baseUrl: "https://authored.example/v1" }),
+      modelDefinition("vertex/pinned-headers", { headers: { "X-Authored": "fixture-secret" } }),
+    ],
+  });
+  await ensureModels(configForProviders({ clawrouter: configuredProvider }), agentDir, {
+    env: state.env,
+    pluginMetadataSnapshot,
+    providerDiscoveryProviderIds: ["clawrouter"],
+  });
+  const contents = loadPersistedPluginModelCatalogsReadOnly(agentDir)[0]?.contents;
+  assert(contents);
+  expect(contents).not.toContain("fixture-secret");
+  const saved: ModelProviderConfig = JSON.parse(contents).providers.clawrouter;
+  expect(saved.models).toMatchObject([
+    { id: "openai/chat", params: { clawrouterRoute: route } },
+    {
+      id: "vertex/opaque-catalog-id",
+      name: "My Vertex model",
+      params: {
+        clawrouterRoute: { api: "anthropic-messages", baseUrl: nativeUrl, upstreamModel: "chat" },
+      },
+    },
+    { id: "vertex/pinned-api", api: "openai-responses" },
+    { id: "vertex/pinned-url" },
+    { id: "vertex/pinned-headers" },
+    { id: "google/gemini-4-argon", params: { clawrouterRoute: { upstreamModel: "gemini-4" } } },
+    { id: "aws-bedrock/amazon.nova-lite-v1:0", baseUrl: bedrockUrl },
+  ]);
+  const vertex = saved.models.find((model) => model.id === "vertex/opaque-catalog-id");
+  expect([vertex?.api, vertex?.baseUrl]).toEqual([undefined, undefined]);
+  expect(
+    saved.models
+      .filter((model) => model.id.startsWith("vertex/pinned-"))
+      .map((model) => model.params),
+  ).toEqual([undefined, undefined, undefined]);
+});
+
+it("keeps ordinary inventory when an optional route policy fails to load", () => {
+  const model = modelDefinition("ordinary", { params: { private: "fixture-secret" } });
+  const provider = { ...native, models: [model] };
+  const policy = vi
+    .spyOn(policyArtifacts, "resolveProviderPolicySurfaceForOwner")
+    .mockImplementation(() => {
+      throw new Error("broken fixture policy");
+    });
+  try {
+    const inventory = projectPluginModelCatalogProvider({
+      provider,
+      id: "fixture",
+      manifest: metadata.manifestRegistry.plugins[0],
+      listedModels: provider.models,
+      mergedModels: provider.models,
+    });
+    expect(inventory?.models.map(({ id, params }) => ({ id, params }))).toEqual([
+      { id: "ordinary", params: undefined },
+    ]);
+  } finally {
+    policy.mockRestore();
+  }
 });
 
 const customProvider = providerEntry("https://proxy.example/v1");
@@ -228,15 +429,7 @@ function discoveryParams(providers = ["fixture"], selected = providers) {
 }
 
 it("does not recover a generated native endpoint over an authored custom provider", async () => {
-  await replacePersistedPluginModelCatalogs({
-    agentDir,
-    pluginCatalogWrites: {
-      "plugins/catalog-owner/catalog.json": JSON.stringify({
-        generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY,
-        providers: { fixture: native },
-      }),
-    },
-  });
+  await seedCatalogs({ [catalogOwner.id]: generatedCatalog({ fixture: native }) });
   const authored = { id: "manual-model", name: "Authored model", contextWindow: 16384 };
   const explicit = {
     ...native,
@@ -244,17 +437,19 @@ it("does not recover a generated native endpoint over an authored custom provide
     models: [{ ...native.models[0]!, ...authored }],
   };
   discoverProviders.mockResolvedValue([discovery()]);
-  const planned = await planSource(
-    configForProviders({ fixture: explicit }),
-    agentDir,
-    discoveryParams(),
-  );
-  const catalog = planned.pluginCatalogs.find((entry) => entry.pluginId === "catalog-owner");
-  assert(catalog, "The source plan must contain the authored provider");
-  expect(JSON.parse(catalog.contents).providers.fixture).toMatchObject({
-    baseUrl: customProvider.baseUrl,
-    models: [authored],
+  const config = configForProviders({ fixture: explicit });
+  const params = discoveryParams();
+  const planned = await planSource(config, agentDir, params);
+  const registry = ModelRegistry.fromCapturedSources(AuthStorage.inMemory(), rootPath, {
+    ...planned,
+    config,
+    pluginMetadataSnapshot: params.pluginMetadataSnapshot,
   });
+  expect(registry.find("fixture", "manual-model")).toMatchObject({
+    ...authored,
+    baseUrl: customProvider.baseUrl,
+  });
+  expect(registry.find("fixture", "native-model")).toBeUndefined();
 });
 
 it("preserves a selected native alias when its sibling has a custom endpoint", async () => {
@@ -330,26 +525,13 @@ it("keeps a recovered CLI backend catalog with its plugin when discovery skips i
   metadata = createPluginMetadataSnapshotFixture({
     plugins: [{ ...catalogOwner, cliBackends: ["fixture-cli"] }],
   });
-  await replacePersistedPluginModelCatalogs({
-    agentDir,
-    pluginCatalogWrites: {
-      "plugins/catalog-owner/catalog.json": JSON.stringify({
-        generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY,
-        providers: { "fixture-cli": native },
-      }),
-    },
-  });
+  await seedCatalogs({ [catalogOwner.id]: generatedCatalog({ "fixture-cli": native }) });
 
   // An authored provider keeps the plan from skipping, so the recovered entry must be placed.
-  const planned = await planSource(
-    { models: { providers: { configured: native } } },
-    agentDir,
-    context(),
-  );
+  const planned = await planSource(configured, agentDir, context());
 
   assert(planned.modelsJsonContents, "The plan must write a root catalog");
   expect(Object.keys(JSON.parse(planned.modelsJsonContents).providers)).toEqual(["configured"]);
-  const generated = planned.pluginCatalogs.find(({ pluginId }) => pluginId === "catalog-owner");
-  assert(generated, "The plan must keep the plugin catalog");
+  const generated = generatedOwner(planned);
   expect(Object.keys(JSON.parse(generated.contents).providers)).toContain("fixture-cli");
 });

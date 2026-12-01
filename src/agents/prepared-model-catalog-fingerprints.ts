@@ -13,6 +13,7 @@ function fingerprintPreparedModelCatalogPlugins(
     pluginIds: snapshot.pluginIds ?? null,
     policy: snapshot.policyHash,
     workspaceDir: snapshot.workspaceDir ?? null,
+    catalogEntrypointIdentities: snapshot.catalogEntrypointIdentities ?? {},
   });
 }
 

@@ -229,7 +229,8 @@ async function buildSnapshotBatch(
       return prepared;
     };
     const loadInboundPluginRegistry = createPreparedInboundRegistryLoader();
-    const configuredModelRegistries: PreparedConfiguredModelRegistries = new Map();
+    const configuredModelRegistries: PreparedConfiguredModelRegistries | undefined =
+      candidates.length > 1 ? new Map() : undefined;
     // Config objects can change between publications. Share this projection only
     // inside the current build batch so every later publication reads fresh config.
     const configuredHarnessRuntimesByConfig = new Map<OpenClawConfig, readonly string[]>();

@@ -17,7 +17,7 @@ import {
 } from "../plugins/provider-config-owner.js";
 import {
   normalizePluginDiscoveryResult,
-  type runProviderCatalog,
+  runProviderCatalog,
 } from "../plugins/provider-discovery.js";
 import { matchesProviderPluginRef } from "../plugins/provider-registry-shared.js";
 import type { ProviderPlugin } from "../plugins/types.js";
@@ -34,6 +34,7 @@ import type {
   ProviderAuthResolver,
   ProviderConfig,
 } from "./models-config.providers.secret-helpers.js";
+import type { PluginModelCatalogCredentialObservation } from "./plugin-model-catalog-binding.js";
 import { PreparedModelRuntimePublicationSupersededError } from "./prepared-model-runtime.errors.js";
 import { resolveProviderIdForAuth } from "./provider-auth-aliases.js";
 
@@ -44,6 +45,40 @@ type CatalogContext = {
   discoveryAuthConfig?: OpenClawConfig;
   explicitProviders?: Record<string, ProviderConfig> | null;
 };
+
+type RefreshedCatalogProfile = { profileId: string; apiKey: string; generation?: string };
+
+export function resolveLiveProviderCatalogTimeoutMs(env: NodeJS.ProcessEnv): number | null {
+  const live =
+    env.OPENCLAW_LIVE_TEST === "1" || env.OPENCLAW_LIVE_GATEWAY === "1" || env.LIVE === "1";
+  if (!live) {
+    return null;
+  }
+  const raw = env.OPENCLAW_LIVE_PROVIDER_DISCOVERY_TIMEOUT_MS?.trim();
+  if (!raw) {
+    return 15_000;
+  }
+  const parsed = Number(raw);
+  return /^[+]?\d+$/.test(raw) && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 15_000;
+}
+
+export function resolveExistingImplicitProviderFromContext(params: {
+  ctx: CatalogContext;
+  providerIds: readonly string[];
+}): ProviderConfig | undefined {
+  for (const configuredProviders of [
+    params.ctx.explicitProviders,
+    params.ctx.config?.models?.providers,
+  ]) {
+    for (const providerId of params.providerIds) {
+      const configured = findNormalizedProviderValue(configuredProviders ?? undefined, providerId);
+      if (configured) {
+        return configured;
+      }
+    }
+  }
+  return undefined;
+}
 
 export function buildPluginCatalogConfig(
   ctx: CatalogContext,
@@ -125,11 +160,13 @@ export async function prepareProviderCatalogRun(
   },
 ): Promise<
   Parameters<typeof runProviderCatalog>[0] & {
+    isActive: () => boolean;
     timeoutMs?: number | null;
     finalizeCatalogResult?: (result: ProviderCatalogResult) => ProviderCatalogResult;
+    preparedProfile?: RefreshedCatalogProfile;
   }
 > {
-  const { authStore, isActive, preparationAuthority, ...catalogParams } = params;
+  const { authStore, preparationAuthority, ...catalogParams } = params;
   if (!catalogPreparesOAuth(params.provider, params.providerIds)) {
     return catalogParams;
   }
@@ -140,7 +177,7 @@ export async function prepareProviderCatalogRun(
     await import("./models-config.providers.discovery-auth.runtime.js");
   const failedProfileIds = new Set<string>();
   const reportedOutcomes: ProviderCatalogOutcome[] = [];
-  const { resolveProviderAuth, failures } = await withCurrentReadAuthority(
+  const { resolveProviderAuth, failures, preparedProfile } = await withCurrentReadAuthority(
     preparationAuthority,
     () =>
       prepareProviderCatalogOAuthAuth(
@@ -150,7 +187,7 @@ export async function prepareProviderCatalogRun(
           env: params.env,
           provider: params.provider.id,
           resolveProviderAuth: params.resolveProviderAuth,
-          isActive,
+          isActive: catalogParams.isActive,
           onPreparationFailure: (profileIds) => {
             for (const profileId of profileIds) {
               failedProfileIds.add(profileId);
@@ -163,6 +200,7 @@ export async function prepareProviderCatalogRun(
   await withCurrentReadAuthority(preparationAuthority, () => {});
   return {
     ...catalogParams,
+    preparedProfile,
     reportCatalogOutcome: (outcome) => {
       reportedOutcomes.push({ ...outcome });
       params.reportCatalogOutcome?.(outcome);
@@ -247,6 +285,89 @@ export async function reportProviderCatalogSecretFailure(
   return true;
 }
 
+export function selectProviderListing(
+  providerId: string,
+  listing: ProviderConfig,
+  observations: readonly PluginModelCatalogCredentialObservation[],
+  ready: readonly ProviderCatalogOutcome[],
+) {
+  // A ready profile identifies the successful attempt when the hook tried more than one.
+  const observed = observations.filter(
+    ({ provider, auth }) =>
+      normalizeProviderId(provider) === providerId &&
+      (!ready.length ||
+        ready.some((outcome) => !outcome.profileId || outcome.profileId === auth.profileId)),
+  );
+  const selected = observed[0];
+  const same =
+    selected &&
+    observed.every((attempt) => {
+      if (attempt.auth.profileId !== selected.auth.profileId) {
+        return false;
+      }
+      if (attempt.method === "source" || selected.method === "source") {
+        return (
+          attempt.method === "source" &&
+          selected.method === "source" &&
+          attempt.auth.tokenDigest === selected.auth.tokenDigest &&
+          attempt.auth.enterpriseUrl === selected.auth.enterpriseUrl
+        );
+      }
+      const { auth, oauthGeneration } = attempt;
+      return (
+        oauthGeneration === selected.oauthGeneration &&
+        auth.mode === selected.auth.mode &&
+        (auth.discoveryApiKey ?? auth.apiKey) ===
+          (selected.auth.discoveryApiKey ?? selected.auth.apiKey)
+      );
+    });
+  return {
+    models: listing.models,
+    // Config-only results can repeat an authored marker without inspecting the endpoint.
+    listedApiKey: ready.some((outcome) => outcome.modelIdCatalog) ? listing.apiKey : undefined,
+    observation: same ? selected : undefined,
+  };
+}
+
+export function runObservedProviderCatalog(
+  prepared: Parameters<typeof runProviderCatalog>[0] & {
+    preparedProfile?: RefreshedCatalogProfile;
+  },
+  observe?: (value: PluginModelCatalogCredentialObservation) => void,
+) {
+  if (!observe) {
+    return runProviderCatalog(prepared);
+  }
+  return runProviderCatalog({
+    ...prepared,
+    resolveProviderApiKey: (provider) => {
+      const auth = prepared.resolveProviderApiKey(provider);
+      observe({
+        method: "apiKey",
+        provider: provider?.trim() || prepared.provider.id,
+        auth: { ...auth },
+      });
+      return auth;
+    },
+    resolveProviderAuth: (provider, options) => {
+      const auth = prepared.resolveProviderAuth(provider, options);
+      const refreshed = prepared.preparedProfile;
+      observe({
+        method: "auth",
+        provider: provider?.trim() || prepared.provider.id,
+        auth: { ...auth },
+        ...(refreshed &&
+        auth.mode === "oauth" &&
+        auth.profileId === refreshed.profileId &&
+        auth.discoveryApiKey === refreshed.apiKey
+          ? { oauthGeneration: refreshed.generation }
+          : {}),
+      });
+      return auth;
+    },
+  });
+}
+
 /** An authorized selected profile reuses normal bounded provider discovery without failover. */
 export async function loadSelectedProviderAccountCatalog(params: {
   provider: ProviderPlugin;
@@ -276,7 +397,7 @@ export async function loadSelectedProviderAccountCatalog(params: {
   }
   const [{ runProviderCatalogWithTimeout }, { createProviderAuthResolver }] = await Promise.all([
     import("./models-config.providers.implicit.js"),
-    import("./models-config.providers.secrets.js"),
+    import("./models-config.providers.secrets.runtime.js"),
   ]);
   await withCurrentReadAuthority(authority, () => {});
   const selectedStore = { ...authStore, profiles: { [profileId]: credential } };

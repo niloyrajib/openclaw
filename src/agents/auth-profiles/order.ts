@@ -18,7 +18,7 @@ import {
   type AuthCredentialReasonCode,
 } from "./credential-state.js";
 import { resolveExplicitAuthOrderSelection } from "./explicit-order.js";
-import { isPendingOAuthRefreshFence } from "./oauth-refresh-marker.js";
+import { isOAuthRefreshFence, isPendingOAuthRefreshFence } from "./oauth-refresh-marker.js";
 import { dedupeProfileIds } from "./profile-list.js";
 import { isSetupCredentialAccessible } from "./setup-access.js";
 import type { AuthProfileCredential, AuthProfileStore } from "./types.js";
@@ -190,6 +190,20 @@ export function prependAuthProfilePin(
 export function resolveAuthProfileOrderWithMetadata(
   params: ResolveAuthProfileOrderParams,
 ): AuthProfileOrderResolution {
+  return resolveOrderedProfiles(params, false);
+}
+
+/** Inventory alone may compare a fenced generation; it cannot authenticate with it. */
+export function resolveFencedInventoryProfileOrder(
+  params: Omit<ResolveAuthProfileOrderParams, "readinessMode">,
+): string[] {
+  return resolveOrderedProfiles({ ...params, readinessMode: "read-only" }, true).profileIds;
+}
+
+function resolveOrderedProfiles(
+  params: ResolveAuthProfileOrderParams,
+  includeFencedGeneration: boolean,
+): AuthProfileOrderResolution {
   const { cfg, store, provider, preferredProfile, forModel } = params;
   const providerKey = normalizeProviderId(provider);
   const { providerAuthKey, matchesStoredProvider } = prepareProviderCompatibility(params);
@@ -232,7 +246,12 @@ export function resolveAuthProfileOrderWithMetadata(
     });
     return (
       eligibility.eligible ||
-      (params.readinessMode === "read-only" && eligibility.reasonCode === "unresolved_ref")
+      (params.readinessMode === "read-only" &&
+        (eligibility.reasonCode === "unresolved_ref" ||
+          (includeFencedGeneration &&
+            (eligibility.reasonCode === "refresh_failed" || eligibility.reasonCode === "expired") &&
+            store.profiles[profileId]?.type === "oauth" &&
+            isOAuthRefreshFence(store.profiles[profileId]))))
     );
   };
   let filtered = baseOrder.filter(isValidProfile);

@@ -1,7 +1,9 @@
 // Provider discovery contract helpers define reusable discovery tests for provider plugins.
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { oauth, providerConfig } from "../../agents/model-catalog-fixtures.test-support.js";
 import { runProviderCatalog } from "../../plugins/provider-discovery.js";
 import {
   registerProviderPlugins as registerProviders,
@@ -26,18 +28,19 @@ type DiscoveryContractOptions = {
   githubCopilotRegisterRuntimeModuleId?: string;
 };
 
-function setRuntimeAuthStore(store?: AuthProfileStore) {
-  ensureAuthProfileStoreMock.mockReturnValue(store ?? { version: 1, profiles: {} });
+function setRuntimeAuthStore(store: AuthProfileStore = { version: 1, profiles: {} }) {
+  ensureAuthProfileStoreMock.mockReturnValue(store);
   listProfilesForProviderMock.mockImplementation(
     (authStore: AuthProfileStore, providerId: string) =>
       Object.entries(authStore.profiles)
         .filter(([, credential]) => credential.provider === providerId)
         .map(([profileId]) => profileId),
   );
+  return store;
 }
 
 function setProfile(profileId: string, credential: AuthProfileStore["profiles"][string]) {
-  setRuntimeAuthStore({ version: 1, profiles: { [profileId]: credential } });
+  return setRuntimeAuthStore({ version: 1, profiles: { [profileId]: credential } });
 }
 
 function installCatalogFetch(ids: string[]) {
@@ -48,13 +51,6 @@ function installCatalogFetch(ids: string[]) {
     );
   });
   afterEach(() => vi.unstubAllGlobals());
-}
-
-function providerConfig(
-  id: string,
-  config: NonNullable<NonNullable<OpenClawConfig["models"]>["providers"]>[string],
-): OpenClawConfig {
-  return { models: { providers: { [id]: config } } };
 }
 
 type ProviderCatalogParams = Parameters<typeof runProviderCatalog>[0];
@@ -263,31 +259,59 @@ export function describeGithubCopilotProviderDiscoveryContract(params: {
       });
     });
 
-    it("keeps env-token base URL resolution provider-owned", async () => {
-      vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [] }));
-      resolveCopilotRuntimeAuthMock.mockResolvedValueOnce({
-        apiKey: "copilot-api-token",
-        source: "validated:https://api.github.com/copilot_internal/user",
-        baseUrl: "https://copilot-proxy.example.com",
-      });
-
-      await expect(
-        runCatalog({
-          provider: getProvider("github-copilot"),
-          env: { COPILOT_GITHUB_TOKEN: "github-env-token" },
-        }),
-      ).resolves.toEqual({
-        provider: {
-          baseUrl: "https://copilot-proxy.example.com",
-          models: [],
-        },
-        outcomes: [{ provider: "github-copilot", status: "ready" }],
-      });
-      expect(resolveCopilotRuntimeAuthMock.mock.calls.at(0)?.[0]).toMatchObject({
-        githubToken: "github-env-token",
-        env: { COPILOT_GITHUB_TOKEN: "github-env-token" },
-      });
-    });
+    it.each(["profile", "env"])(
+      "observes the %s source token, not the exchanged catalog bearer",
+      async (source) => {
+        const { runProviderCatalogWithTimeout } =
+          await import("../../agents/models-config.providers.implicit.js");
+        const id = "github-copilot";
+        const profile = oauth(id, Date.now() + 3_600_000);
+        const profileId = source === "profile" ? id + ":github" : undefined;
+        const store = profileId ? setProfile(profileId, profile) : setRuntimeAuthStore();
+        const githubToken = profileId ? profile.refresh : "github-env-token";
+        const env = profileId
+          ? { COPILOT_GITHUB_DOMAIN: "lab.ghe.com" }
+          : { COPILOT_GITHUB_TOKEN: githubToken };
+        const baseUrl = "https://copilot-proxy.example.com";
+        const bearer = "exchanged-request-token-" + source;
+        resolveCopilotRuntimeAuthMock.mockResolvedValueOnce({ apiKey: bearer, baseUrl });
+        const model = { id: "account-only" };
+        const data = profileId ? [{ ...model, model_picker_enabled: true }] : [];
+        const wire = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data }));
+        const observe = vi.fn();
+        const listed = await runProviderCatalogWithTimeout({
+          provider: getProvider(id),
+          config: {},
+          env,
+          agentDir: "/fixture",
+          authStore: store,
+          timeoutMs: null,
+          resolveProviderApiKey: () => ({ apiKey: undefined }),
+          resolveProviderAuth: noAuth,
+          observeCredential: observe,
+        });
+        expect(observe).toHaveBeenCalledExactlyOnceWith({
+          method: "source",
+          provider: id,
+          auth: { tokenDigest: sha256Hex(githubToken), profileId, enterpriseUrl: undefined },
+        });
+        expect(observe).toHaveBeenCalledBefore(resolveCopilotRuntimeAuthMock);
+        const exchange = {
+          githubToken,
+          env,
+          githubDomain: profileId ? "lab.ghe.com" : "github.com",
+        };
+        expect(resolveCopilotRuntimeAuthMock).toHaveBeenCalledWith(exchange);
+        expect(new Headers(wire.mock.calls[0]?.[1]?.headers).get("authorization")).toBe(
+          "Bearer " + bearer,
+        );
+        expect(listed).toEqual({
+          provider: { baseUrl, models: profileId ? [expect.objectContaining(model)] : [] },
+          outcomes: [{ provider: id, ...(profileId ? { profileId } : {}), status: "ready" }],
+        });
+        expect(JSON.stringify(listed)).not.toContain(bearer);
+      },
+    );
   });
 }
 

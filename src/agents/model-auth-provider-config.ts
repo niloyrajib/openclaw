@@ -36,9 +36,11 @@ import { readInlineProviderApiKeyUsage } from "./auth-profiles/usage-state.js";
 import { resolveEnvApiKey, type EnvApiKeyResult } from "./model-auth-env.js";
 import {
   CUSTOM_LOCAL_AUTH_MARKER,
-  isKnownEnvApiKeyMarker,
   isNonSecretApiKeyMarker,
+  matchesEnvApiKeyMarker,
+  matchesNonSecretApiKeyMarker,
   SECRETREF_ENV_HEADER_MARKER_PREFIX,
+  type PreparedApiKeyMarkers,
 } from "./model-auth-markers.js";
 import {
   resolveAwsSdkEnvVarName,
@@ -136,6 +138,25 @@ export function resolveProviderConfigSecretInput(
   };
 }
 
+/** Only an immutable source capture can reuse the authored input across model rows. */
+export function createProviderConfigSecretInputLookup(
+  cfg: OpenClawConfig,
+  sourceConfig?: OpenClawConfig,
+) {
+  if (!sourceConfig) {
+    return (provider: string) => resolveProviderConfigSecretInput(cfg, provider);
+  }
+  const inputs = new Map<string, ReturnType<typeof resolveProviderConfigSecretInput>>();
+  return (provider: string) => {
+    let input = inputs.get(provider);
+    if (!input) {
+      input = resolveProviderConfigSecretInput(cfg, provider, sourceConfig);
+      inputs.set(provider, input);
+    }
+    return input;
+  };
+}
+
 /** Reads a literal or env-secret marker for a custom provider entry. */
 export function getCustomProviderApiKey(
   cfg: OpenClawConfig | undefined,
@@ -156,6 +177,7 @@ export function resolveUsableCustomProviderApiKey(params: {
   env?: NodeJS.ProcessEnv;
   secretSentinels?: boolean;
   authStore?: AuthProfileStore;
+  markers?: PreparedApiKeyMarkers;
 }): {
   apiKey: string;
   source: string;
@@ -204,10 +226,10 @@ export function resolveUsableCustomProviderApiKey(params: {
   if (!customKey) {
     return null;
   }
-  if (!isNonSecretApiKeyMarker(customKey)) {
+  if (!matchesNonSecretApiKeyMarker(customKey, params.markers)) {
     return { apiKey: customKey, source: "models.json" };
   }
-  if (isKnownEnvApiKeyMarker(customKey)) {
+  if (matchesEnvApiKeyMarker(customKey, params.markers)) {
     const envValue = normalizeOptionalSecretInput((params.env ?? process.env)[customKey]);
     if (!envValue) {
       return null;
@@ -413,18 +435,18 @@ function canUseProfileAsProviderEntryApiKey(params: {
 }
 
 /** Classifies a provider entry apiKey as literal/profile/marker before resolving secrets. */
-export function resolveProviderEntryApiKeyProfileReference(params: {
-  cfg?: OpenClawConfig;
-  sourceConfig?: OpenClawConfig;
-  authAliasLookupParams?: ProviderAuthAliasLookupParams;
-  provider: string;
-  store: AuthProfileStore;
-}): ProviderEntryApiKeyProfileReference {
-  const { providerConfig, ref } = resolveProviderConfigSecretInput(
-    params.cfg,
-    params.provider,
-    params.sourceConfig,
-  );
+export function resolveProviderEntryApiKeyProfileReference(
+  params: {
+    markers?: PreparedApiKeyMarkers;
+    cfg?: OpenClawConfig;
+    sourceConfig?: OpenClawConfig;
+    authAliasLookupParams?: ProviderAuthAliasLookupParams;
+    provider: string;
+    store: AuthProfileStore;
+  },
+  input = resolveProviderConfigSecretInput(params.cfg, params.provider, params.sourceConfig),
+): ProviderEntryApiKeyProfileReference {
+  const { providerConfig, ref } = input;
   if (ref) {
     return { kind: "none" };
   }
@@ -432,10 +454,12 @@ export function resolveProviderEntryApiKeyProfileReference(params: {
   if (!perEntryRawKey) {
     return { kind: "none" };
   }
-  if (isNonSecretApiKeyMarker(perEntryRawKey)) {
+  if (matchesNonSecretApiKeyMarker(perEntryRawKey, params.markers)) {
     return {
       kind: "marker",
-      evidence: isKnownEnvApiKeyMarker(perEntryRawKey) ? "environment" : "synthetic",
+      evidence: matchesEnvApiKeyMarker(perEntryRawKey, params.markers)
+        ? "environment"
+        : "synthetic",
     };
   }
   const credential = params.store.profiles[perEntryRawKey];

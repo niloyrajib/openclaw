@@ -61,8 +61,11 @@ import {
 import {
   applyAuthStorageData,
   assertAuthStorageSecretRefsMaterialized,
+  authStorageCatalogReaders,
+  collectStateOnlyAuthProfileIds,
   materializeAuthStorageStore,
   projectAuthoritativeAuthStorageData,
+  projectSdkCatalogAuth,
 } from "./auth-storage-projection.js";
 import type {
   AuthCredential,
@@ -108,15 +111,6 @@ type StorageBackend = Omit<AuthStorageBackend, "withLockAsync"> & {
 function parseStorageData(content: string | undefined): AuthStorageData {
   // SAFETY: Custom backends must supply serialized AuthStorageData; this legacy contract is unchecked.
   return content ? (JSON.parse(content) as AuthStorageData) : {};
-}
-
-function collectStateOnlyAuthProfileIds(store: AuthProfileStore): string[] {
-  const referenced = new Set([
-    ...Object.values(store.order ?? {}).flat(),
-    ...Object.values(store.lastGood ?? {}),
-    ...Object.keys(store.usageStats ?? {}),
-  ]);
-  return [...referenced].filter((profileId) => !store.profiles[profileId]);
 }
 
 function loadSqliteAuthStorageStore(
@@ -177,6 +171,10 @@ class SqliteAuthStorageBackend implements StorageBackend {
     this.scope.assertCredentialReady(source, baseUrl);
   }
 
+  get catalogStore(): AuthProfileStore {
+    return materializeAuthStorageStore(this.scope.store, this.resolveMaterializedRuntimeStores());
+  }
+
   private captureCredentialSources(store: RuntimeAuthProfileStore, databasePath?: string): void {
     const persisted = new Set(store.runtimePersistedProfileIds ?? []);
     this.credentialSources = new Map(
@@ -196,6 +194,7 @@ class SqliteAuthStorageBackend implements StorageBackend {
         return source ? [[credential.provider, source]] : [];
       }),
     );
+    this.scope.store = store;
   }
 
   read(): string {
@@ -327,6 +326,18 @@ export class AuthStorage {
     private readonly config?: OpenClawConfig,
   ) {
     this.storage = storage;
+    authStorageCatalogReaders.set(this, {
+      runtimeApiKeys: this.runtimeOverrides,
+      read: () =>
+        this.loadError
+          ? undefined
+          : projectSdkCatalogAuth(
+              this.getAll(),
+              this.runtimeOverrides,
+              storage instanceof SqliteAuthStorageBackend ? storage.catalogStore : undefined,
+            ),
+      ...(storage.readAsync ? { reload: () => this.reloadAsync() } : {}),
+    });
     if (data) {
       this.setData(data);
     } else {

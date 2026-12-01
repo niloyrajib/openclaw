@@ -6,7 +6,7 @@ import {
 import {
   createProviderApiKeyResolverFromPreparedCredentials,
   createProviderAuthResolver,
-} from "../models-config.providers.secrets.js";
+} from "../models-config.providers.secrets.runtime.js";
 import { preparedModelCatalogAuthIdentity } from "../prepared-model-runtime-auth.js";
 import { dpopCredential } from "./credential-fixtures.test-support.js";
 import {

@@ -110,7 +110,11 @@ export function resolveThinkingDefaultCore(params: ThinkingDefaultParams): Think
     return configured;
   }
   return resolveThinkingDefaultForModel({
-    ...params,
+    provider: params.provider,
+    model: params.model,
+    agentRuntime: params.agentRuntime,
+    providerPolicySource: params.providerPolicySource,
+    catalogResolver: params.catalogResolver,
     catalog: params.catalog ?? buildThinkingCatalog(params),
   });
 }

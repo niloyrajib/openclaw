@@ -5,48 +5,39 @@ import {
 } from "../../config/runtime-snapshot.js";
 import type { ModelProviderConfig } from "../../config/types.models.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { createPluginMetadataSnapshotFixture } from "../../plugins/plugin-metadata.test-support.js";
-import { PLUGIN_MODEL_CATALOG_GENERATED_BY } from "../plugin-model-catalog.js";
+import { configFor } from "../model-auth.fixtures.test-support.js";
 import { AuthStorage } from "./auth-storage.js";
 import { ModelRegistry } from "./model-registry.js";
+import { pluginOwnerSnapshot, capturedCatalog } from "./model-registry.test-support.js";
 
 const provider = "deferred-catalog-fixture";
 const pluginId = "deferred-catalog-owner";
 const baseUrl = "https://catalog.example.test/v1";
-const metadata = createPluginMetadataSnapshotFixture({
-  plugins: [{ id: pluginId, providers: [provider], activation: { onStartup: false } }],
-});
-function configWithKey(apiKey: ModelProviderConfig["apiKey"]): OpenClawConfig {
-  return {
-    models: {
-      providers: { [provider]: { baseUrl, api: "openai-completions", models: [], apiKey } },
-    },
-  };
-}
+const metadata = pluginOwnerSnapshot(provider, pluginId, { activation: { onStartup: false } });
+const configWithKey = (apiKey: ModelProviderConfig["apiKey"]) =>
+  configFor(provider, baseUrl, { api: "openai-completions", apiKey });
 const secretRef = (id: string) => ({ source: "store" as const, provider: "default", id });
 const sourceConfig = configWithKey(secretRef("CATALOG_FIXTURE_KEY"));
 const runtimeConfig = configWithKey("resolved-fixture-key");
 
-function createRegistry(config: OpenClawConfig) {
+function createRegistry(config: OpenClawConfig, live = false) {
   return ModelRegistry.create(AuthStorage.inMemory({}), "captured:models.json", {
     config,
     modelsJsonContents: null,
     pluginMetadataSnapshot: metadata,
     pluginCatalogs: [
-      {
+      capturedCatalog(
         pluginId,
-        contents: JSON.stringify({
-          generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY,
-          providers: {
-            [provider]: {
-              baseUrl,
-              api: "openai-completions",
-              apiKey: "stale-cached-key-must-not-admit-inventory",
-              models: [{ id: "discovered-chat-model" }],
-            },
+        {
+          [provider]: {
+            baseUrl,
+            api: "openai-completions",
+            apiKey: "stale-cached-key-must-not-admit-inventory",
+            models: [{ id: "discovered-chat-model" }],
           },
-        }),
-      },
+        },
+        live ? [provider] : undefined,
+      ),
     ],
   });
 }
@@ -54,12 +45,14 @@ function createRegistry(config: OpenClawConfig) {
 afterEach(clearRuntimeConfigSnapshot);
 
 it.each(["source", "runtime"] as const)(
-  "retains discovered inventory for a materialized provider key with %s config",
+  "shows a live listing for a materialized provider key with %s config without trusting legacy storage",
   (view) => {
     setRuntimeConfigSnapshot(runtimeConfig, sourceConfig);
-    const registry = createRegistry(view === "source" ? sourceConfig : runtimeConfig);
+    const config = view === "source" ? sourceConfig : runtimeConfig;
+    const registry = createRegistry(config, true);
     expect(registry.getError()).toBeUndefined();
     expect(registry.getAll().map((model) => model.id)).toEqual(["discovered-chat-model"]);
+    expect(createRegistry(config).getAll()).toEqual([]);
   },
 );
 

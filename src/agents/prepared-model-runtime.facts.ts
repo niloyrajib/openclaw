@@ -7,6 +7,7 @@ import {
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { hashRuntimeConfigValue } from "../config/runtime-snapshot.js";
 import { projectConfigOntoRuntimeSourceSnapshot } from "../config/runtime-source-projection.js";
+import { getDatabaseProcessRole } from "../infra/database-engine/admission-scope.js";
 import { prepareMediaCapabilityProviders } from "../plugins/capability-provider-runtime.js";
 import { normalizePluginsConfig } from "../plugins/config-state.js";
 import {
@@ -23,6 +24,7 @@ import type { ProviderRuntimeModel } from "../plugins/provider-runtime-model.typ
 import { getPluginRegistryInspectionResources } from "../plugins/registry-inspection-resources.js";
 import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
 import { resolveRuntimeSyntheticAuthProviderRefs } from "../plugins/synthetic-auth.runtime.js";
+import { inlineCredentialProviderIds } from "./agent-auth-credentials.js";
 import { prepareAmbientAgentCredentialsForDiscovery } from "./agent-auth-discovery.js";
 import { discoverModelsFromCapturedSources } from "./agent-model-discovery.js";
 import { withAgentRosterFactsBatch } from "./agent-scope-config.js";
@@ -435,6 +437,7 @@ export async function prepareWorkspaceBuildGroup(
             : [
                 ...facts.providerIds,
                 ...Object.keys(facts.credentials).map(normalizeProviderId),
+                ...inlineCredentialProviderIds(facts.input.config),
                 // An ended sign-in keeps its account's saved rows, so its models stay known
                 // and their turns report the sign-in instead of an unknown model.
                 ...Object.values(facts.authStore.profiles).flatMap((profile) =>
@@ -566,17 +569,27 @@ export async function prepareConfiguredRuntimeFactsBatch(params: {
       facts.input.agentDir,
       facts.configuredGeneratedCatalogPluginIds,
       facts.env,
+      facts.configuredGeneratedCatalogPluginIds.length && getDatabaseProcessRole() === "gateway"
+        ? (await import("../config/sessions/session-transcript-worker-runtime.js"))
+            .readPluginCatalogsOnWarmStoreLane
+        : undefined,
     );
     params.assertCurrent?.(facts.input);
-    const key = fingerprintPreparedRuntimeFacts({
-      config: hashRuntimeConfigValue(facts.input.config),
-      sourceModels: projectConfigOntoRuntimeSourceSnapshot(facts.input.config).models,
-      credentials: facts.credentials,
-      modelsJsonContents,
-      pluginCatalogs,
-      excludeGeneratedProviderIds,
-      staticProviderConfigs,
-    });
+    // Only a registry shared with another input needs a content key. A single private
+    // slot never compares its config, credentials, or serialized catalog to another agent.
+    const key =
+      params.registries || params.agentFacts.length > 1
+        ? fingerprintPreparedRuntimeFacts({
+            config: hashRuntimeConfigValue(facts.input.config),
+            sourceModels: projectConfigOntoRuntimeSourceSnapshot(facts.input.config).models,
+            credentials: facts.credentials,
+            ...(pluginCatalogs.length ? { authStore: facts.authStore, env: facts.env } : {}),
+            modelsJsonContents,
+            pluginCatalogs,
+            excludeGeneratedProviderIds,
+            staticProviderConfigs,
+          })
+        : "";
     const candidates = registriesBySource.get(key) ?? [];
     // Match executable hooks by identity so distinct AuthStorage closure generations never merge.
     let prepared = candidates.find(

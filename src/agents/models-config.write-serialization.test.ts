@@ -1,6 +1,5 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { expectDefined } from "@openclaw/normalization-core";
 import { beforeAll, beforeEach, expect, it as baseIt, vi } from "vitest";
 import {
@@ -12,33 +11,22 @@ import { createDeferredCore } from "../shared/deferred.js";
 import { configFor as modelConfig, modelDefinition } from "./model-auth.fixtures.test-support.js";
 import { MODELS_JSON_STATE } from "./models-config-state.js";
 import {
+  catalogWrites,
+  generatedCatalog as catalog,
+  readCatalogCacheRow,
+  updateCatalogCacheRow,
+} from "./models-config-state.test-support.js";
+import {
   CUSTOM_PROXY_MODELS_CONFIG,
   installModelsConfigTestHooks,
   withModelsTempHome,
 } from "./models-config.e2e-harness.js";
 import { readGeneratedModelsJson } from "./models-config.test-utils.js";
 import {
-  encodePluginModelCatalogRelativePath,
   loadPersistedPluginModelCatalogsReadOnly,
-  PLUGIN_MODEL_CATALOG_GENERATED_BY,
   pruneRemovedProviderPluginModelCatalogs,
   replacePersistedPluginModelCatalogs,
 } from "./plugin-model-catalog.js";
-
-type CacheRow = { value_json: string; updated_at: number };
-function readRawCatalogCacheRow(agentDir: string, pluginId: string): CacheRow {
-  const database = new DatabaseSync(path.join(agentDir, "openclaw-agent.sqlite"), {
-    readOnly: true,
-  });
-  try {
-    const row = database
-      .prepare("SELECT value_json, updated_at FROM cache_entries WHERE scope = ? AND key = ?")
-      .get("plugin-model-catalog-v1", pluginId) as CacheRow | undefined;
-    return expectDefined(row, `Missing generated catalog cache row for ${pluginId}`);
-  } finally {
-    database.close();
-  }
-}
 
 const planOpenClawModelsJsonMock = vi.fn();
 const writePrivateStoreTextWriteMock = vi.fn();
@@ -50,18 +38,10 @@ type StoreWrite = {
 const writeActual = ({ filePath, store, content }: StoreWrite) =>
   store.writeText(path.basename(filePath), content);
 
-function catalog(providers: Record<string, unknown>) {
-  return JSON.stringify({ generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY, providers });
-}
-
-function catalogWrites(pluginId: string, contents: string) {
-  return { [encodePluginModelCatalogRelativePath(pluginId)]: contents };
-}
-
 function publishCatalog(agentDir: string, pluginId: string, contents: string) {
   return replacePersistedPluginModelCatalogs({
     agentDir,
-    pluginCatalogWrites: catalogWrites(pluginId, contents),
+    pluginCatalogWrites: catalogWrites({ [pluginId]: contents }),
   });
 }
 
@@ -69,7 +49,7 @@ function planCatalog(pluginId: string, contents: string) {
   planOpenClawModelsJsonMock.mockResolvedValue({
     action: "write",
     contents: emptyModelsJson,
-    pluginCatalogWrites: catalogWrites(pluginId, contents),
+    pluginCatalogWrites: catalogWrites({ [pluginId]: contents }),
   });
 }
 
@@ -149,10 +129,7 @@ it.for<[string, string, boolean]>([
     const otherCatalog = catalog({ other: provider });
     await replacePersistedPluginModelCatalogs({
       agentDir,
-      pluginCatalogWrites: {
-        [encodePluginModelCatalogRelativePath("ollama")]: contents,
-        [encodePluginModelCatalogRelativePath("other")]: otherCatalog,
-      },
+      pluginCatalogWrites: catalogWrites({ ollama: contents, other: otherCatalog }),
     });
     const before = loadPersistedPluginModelCatalogsReadOnly(agentDir);
     const prune = () =>
@@ -175,7 +152,7 @@ it.for<[string, string, boolean]>([
 
 it("prunes after pending discovery publishes", async ({ agentDir }) => {
   const contents = catalog({ ollama: cachedProvider("https://ollama.com") });
-  const pluginCatalogWrites = catalogWrites("ollama", contents);
+  const pluginCatalogWrites = catalogWrites({ ollama: contents });
   await replacePersistedPluginModelCatalogs({ agentDir, pluginCatalogWrites });
   const entered = createDeferredCore();
   const release = createDeferredCore();
@@ -196,10 +173,7 @@ it("prunes after pending discovery publishes", async ({ agentDir }) => {
   const pruned = catalog({});
   const expected = [{ pluginId: "ollama", contents: pruned }];
   expect(loadPersistedPluginModelCatalogsReadOnly(agentDir)).toEqual(expected);
-  planOpenClawModelsJsonMock.mockImplementationOnce(async ({ pluginCatalogs }) => {
-    expect(pluginCatalogs).toEqual(expected);
-    return { action: "noop", pluginCatalogWrites: catalogWrites("ollama", pruned) };
-  });
+  planOpenClawModelsJsonMock.mockResolvedValueOnce({ action: "noop", pluginCatalogWrites: {} });
   const next = await ensureOpenClawModelsJson({}, agentDir);
   expect(next.publishedSource?.pluginCatalogs).toEqual(expected);
 });
@@ -264,13 +238,9 @@ it("publishes live catalog refreshes without retaining their configurations", as
       options,
     );
 
-    expect(result.publishedSource).toEqual({
-      modelsJsonContents: emptyModelsJson,
-      pluginCatalogs: [{ pluginId: "fixture", contents }],
-    });
-    expect(loadPersistedPluginModelCatalogsReadOnly(agentDir)).toEqual([
-      { pluginId: "fixture", contents },
-    ]);
+    const pluginCatalogs = [{ pluginId: "fixture", contents }];
+    expect(result.publishedSource).toEqual({ modelsJsonContents: emptyModelsJson, pluginCatalogs });
+    expect(loadPersistedPluginModelCatalogsReadOnly(agentDir)).toEqual(pluginCatalogs);
   }
   expect(planOpenClawModelsJsonMock).toHaveBeenCalledTimes(3);
   expect(await fs.readFile(path.join(agentDir, "models.json"), "utf8")).toBe(emptyModelsJson);
@@ -373,13 +343,13 @@ it("writes plugin catalogs into SQLite, not files", async ({ agentDir }) => {
   await expect(fs.access(path.join(agentDir, "plugins"))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it("removes stale plugin catalogs from SQLite", async ({ agentDir }) => {
+it("removes stale plugin catalogs from SQLite in replace mode", async ({ agentDir }) => {
   await publishCatalog(agentDir, "old-provider", `${catalog({})}\n`);
   planOpenClawModelsJsonMock.mockResolvedValue({ action: "noop", pluginCatalogWrites: {} });
   await fs.mkdir(agentDir, { recursive: true });
   await fs.writeFile(path.join(agentDir, "models.json"), emptyModelsJson);
 
-  const result = await ensureOpenClawModelsJson({}, agentDir);
+  const result = await ensureOpenClawModelsJson({ models: { mode: "replace" } }, agentDir);
 
   expect(result.publishedSource?.pluginCatalogs).toEqual([]);
   expect(loadPersistedPluginModelCatalogsReadOnly(agentDir)).toEqual([]);
@@ -397,28 +367,16 @@ it("plans persisted bytes without repair or fingerprint churn", async ({ agentDi
     catalog({ nvidia: { ...nvidia, api: "openai-completions" } }),
   );
   const malformed = catalog({ nvidia });
-  const database = new DatabaseSync(path.join(agentDir, "openclaw-agent.sqlite"));
-  try {
-    database
-      .prepare(
-        "UPDATE cache_entries SET value_json = ?, updated_at = 42 WHERE scope = ? AND key = ?",
-      )
-      .run(malformed, "plugin-model-catalog-v1", "nvidia");
-  } finally {
-    database.close();
-  }
-  planOpenClawModelsJsonMock.mockImplementation(async ({ pluginCatalogs }) => {
-    expect(pluginCatalogs).toEqual([{ pluginId: "nvidia", contents: malformed }]);
-    return { action: "skip" };
-  });
+  updateCatalogCacheRow(agentDir, "nvidia", malformed, 42);
+  planOpenClawModelsJsonMock.mockResolvedValue({ action: "skip" });
 
   await ensureOpenClawModelsJson({}, agentDir);
-  const unchanged = readRawCatalogCacheRow(agentDir, "nvidia");
+  const unchanged = readCatalogCacheRow(agentDir, "nvidia");
   expect(unchanged).toEqual({ value_json: malformed, updated_at: 42 });
   await ensureOpenClawModelsJson({}, agentDir);
 
   expect(planOpenClawModelsJsonMock).toHaveBeenCalledOnce();
-  expect(readRawCatalogCacheRow(agentDir, "nvidia")).toEqual(unchanged);
+  expect(readCatalogCacheRow(agentDir, "nvidia")).toEqual(unchanged);
 });
 
 it.for(["noop", "write"] as const)(

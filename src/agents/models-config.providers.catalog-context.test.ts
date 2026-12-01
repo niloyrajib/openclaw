@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { flushLogger, resetLogger, setLoggerOverride } from "../logging/logger.js";
+import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
 import type { ProviderCatalogOutcome } from "../plugins/provider-catalog.types.js";
 import {
   normalizePluginDiscoveryResult,
@@ -22,12 +23,23 @@ import {
   createOAuthRefreshCredential,
 } from "./auth-profiles/credential-fixtures.test-support.js";
 import { OAuthRefreshFailureError } from "./auth-profiles/oauth-refresh-failure.js";
+import {
+  createFailedOAuthRefreshFence,
+  createOAuthRefreshFence,
+} from "./auth-profiles/oauth-refresh-marker.js";
 import { resolveApiKeyForProfile } from "./auth-profiles/oauth.js";
+import type { AuthProfileCredential } from "./auth-profiles/types.js";
+import { configFor } from "./model-auth.fixtures.test-support.js";
 import {
   loadSelectedProviderAccountCatalog,
   prepareProviderCatalogRun,
+  runObservedProviderCatalog,
 } from "./models-config.providers.catalog-context.js";
 import type { ProviderAuthResolver } from "./models-config.providers.secret-helpers.js";
+import {
+  getPluginModelCatalogBinding,
+  type PluginModelCatalogCredentialObservation,
+} from "./plugin-model-catalog-binding.js";
 
 vi.mock("./auth-profiles/oauth.js", () => ({ resolveApiKeyForProfile: vi.fn() }));
 
@@ -45,6 +57,24 @@ type PrepareParams = Parameters<typeof prepareProviderCatalogRun>[0];
 const prepare = (params: Omit<PrepareParams, "config" | "env" | "isActive">) =>
   prepareProviderCatalogRun({ config: {}, env: {}, isActive: () => true, ...params });
 
+function selectedAccount(
+  agentDir: string,
+  providerId = "fixture",
+  credential: AuthProfileCredential = createApiKeyCredential(providerId, "synthetic-key"),
+) {
+  const profileId = `${providerId}:selected`;
+  return {
+    providerId,
+    profileId,
+    agentDir,
+    workspaceDir: agentDir,
+    config: {},
+    authStore: createAuthProfileStoreFixture({ [profileId]: credential }),
+    isCurrent: () => true,
+    assertCurrent: () => {},
+  };
+}
+
 afterEach(async () => {
   await flushLogger();
   setLoggerOverride(null);
@@ -60,10 +90,10 @@ it("revalidates selected-account authority before consuming an awaited discovery
   const beforeRequest = vi.fn();
   let current = true;
   const readCredential = vi.fn(() => "synthetic-key");
-  const authStore = createAuthProfileStoreFixture({
-    "fixture:selected": createApiKeyCredential("fixture", "synthetic-key"),
+  const account = selectedAccount(agentDir);
+  Object.defineProperty(account.authStore.profiles[account.profileId]!, "key", {
+    get: readCredential,
   });
-  Object.defineProperty(authStore.profiles["fixture:selected"], "key", { get: readCredential });
   const readOutcomes = vi.fn(() => [
     { provider: "fixture", profileId: "fixture:selected", status: "ready" as const },
   ]);
@@ -85,16 +115,9 @@ it("revalidates selected-account authority before consuming an awaited discovery
       },
       [],
     ),
-    providerId: "fixture",
-    profileId: "fixture:selected",
-    authStore,
-    config: {},
-    agentDir,
-    workspaceDir: agentDir,
-    isCurrent: () => true,
+    ...account,
     beforeRequest,
     // Foreign commits become visible through the awaited source read.
-    assertCurrent: () => {},
     withCurrent: async <T>(consume: () => T): Promise<Awaited<T>> => {
       await Promise.resolve();
       if (!current) {
@@ -123,26 +146,21 @@ it("revalidates selected-account authority before consuming an awaited discovery
 it.each(["api_key", "oauth"] as const)(
   "keeps an explicitly selected %s account ahead of the configured provider key",
   async (type) => {
-    const profileId = "openai:selected";
+    const key = type === "api_key" ? "synthetic-selected-key" : "synthetic-selected-token";
     const credential =
       type === "api_key"
-        ? createApiKeyCredential("openai", "synthetic-selected-key")
-        : createOAuthRefreshCredential({
-            access: "synthetic-selected-token",
-            expires: Date.now() + 60_000,
-          });
-    const config = {
-      models: {
-        providers: {
-          openai: {
-            baseUrl: "https://api.openai.com/v1",
-            auth: "api-key" as const,
-            apiKey: "synthetic-unselected-config-key",
-            models: [],
-          },
-        },
-      },
-    };
+        ? createApiKeyCredential("openai", key)
+        : createOAuthRefreshCredential({ access: key });
+    const account = selectedAccount(
+      tempDirs.make("selected-catalog-config-key-"),
+      "openai",
+      credential,
+    );
+    const { profileId } = account;
+    const config = configFor("openai", "https://api.openai.com/v1", {
+      auth: "api-key",
+      apiKey: "synthetic-unselected-config-key",
+    });
     const provider = catalogProvider(
       "openai",
       "OpenAI",
@@ -150,24 +168,17 @@ it.each(["api_key", "oauth"] as const)(
         const auth = ctx.resolveProviderAuth("openai");
         expect(auth.profileId).toBe(profileId);
         expect(auth.mode).toBe(type);
-        expect(auth.discoveryApiKey).toBe(
-          type === "api_key" ? "synthetic-selected-key" : "synthetic-selected-token",
-        );
+        expect(auth.discoveryApiKey).toBe(key);
         expect(ctx.config).toBe(config);
         return { providers: {}, outcomes: [{ provider: "openai", profileId, status: "ready" }] };
       },
       [],
     );
     const result = await loadSelectedProviderAccountCatalog({
+      ...account,
       provider,
-      providerId: "openai",
-      profileId,
-      authStore: createAuthProfileStoreFixture({ [profileId]: credential }),
       config,
-      agentDir: tempDirs.make("selected-catalog-config-key-"),
       workspaceDir: "/fixture/workspace",
-      isCurrent: () => true,
-      assertCurrent: () => {},
     });
     expect(result).toEqual([{ provider: "openai", profileId, status: "ready" }]);
   },
@@ -205,20 +216,7 @@ it("bypasses a selected account's HTTP cache on explicit refresh", async () => {
     [],
   );
   const read = (refresh: boolean) =>
-    loadSelectedProviderAccountCatalog({
-      provider,
-      providerId: "fixture",
-      profileId: "fixture:selected",
-      authStore: createAuthProfileStoreFixture({
-        "fixture:selected": createApiKeyCredential("fixture", "synthetic-key"),
-      }),
-      config: {},
-      agentDir,
-      workspaceDir: agentDir,
-      refresh,
-      isCurrent: () => true,
-      assertCurrent: () => {},
-    });
+    loadSelectedProviderAccountCatalog({ ...selectedAccount(agentDir), provider, refresh });
   try {
     expect((await read(false))[0]?.modelAccessPrograms?.[0]?.cyber).toEqual(["daybreak_blue"]);
     cyber = [];
@@ -251,7 +249,7 @@ it("does not start OAuth refresh after catalog preparation closes during runtime
   expect(resolveApiKeyForProfile).not.toHaveBeenCalled();
 });
 
-it("passes refreshed OAuth grant metadata to the catalog", async () => {
+it("binds the catalog to the refreshed OAuth generation and passes its grant metadata", async () => {
   const agentDir = tempDirs.make("catalog-oauth-grant-");
   const profileId = "openai:sharing";
   const credential = createOAuthRefreshCredential({
@@ -262,6 +260,7 @@ it("passes refreshed OAuth grant metadata to the catalog", async () => {
   const refreshed = {
     ...credential,
     access: "refreshed-access",
+    refresh: "refreshed-generation",
     expires: Date.now() + 600_000,
     authFlow: undefined,
   };
@@ -292,7 +291,35 @@ it("passes refreshed OAuth grant metadata to the catalog", async () => {
     }),
     resolveProviderApiKey: () => ({ apiKey: undefined }),
   });
-  await runProviderCatalog(prepared);
+  let observation: PluginModelCatalogCredentialObservation | undefined;
+  await runObservedProviderCatalog(prepared, (value) => {
+    observation = value;
+  });
+  expect(observation).toBeDefined();
+  const facts = {
+    config: {},
+    env: {},
+    credentials: {},
+    pluginId: "openai",
+    provider: "openai",
+    method: "auth" as const,
+    metadata: createPluginMetadataSnapshotFixture({
+      plugins: [{ id: "openai", providers: ["openai"] }],
+    }),
+  };
+  const saved = getPluginModelCatalogBinding({ ...facts, authStore: store, observation });
+  expect(saved).toBeDefined();
+  const restored = (current: typeof credential) =>
+    getPluginModelCatalogBinding({
+      ...facts,
+      authStore: createAuthProfileStoreFixture({ [profileId]: current }),
+    });
+  const ended = (current: typeof credential) =>
+    createFailedOAuthRefreshFence(createOAuthRefreshFence({ profileId, credential: current }));
+  expect(restored(refreshed)).toBe(saved);
+  expect(restored(ended(refreshed))).toBe(saved);
+  expect(restored(credential)).not.toBe(saved);
+  expect(restored(ended(credential))).not.toBe(saved);
   expect(observedAuth).toEqual({
     apiKey: "oauth-marker",
     discoveryApiKey: refreshed.access,

@@ -16,6 +16,8 @@ import { withAgentDirEnv } from "./auth-profiles/sqlite.test-support.js";
 import type { AuthProfileStore } from "./auth-profiles/types.js";
 import { modelDefinition, providerConfig } from "./model-auth.fixtures.test-support.js";
 import { planModelsJsonForTest } from "./models-config.plan.test-support.js";
+import { AuthStorage } from "./sessions/auth-storage.core.js";
+import { ModelRegistry } from "./sessions/model-registry.core.js";
 
 const discovery = vi.hoisted(() => ({ providers: new Array<ProviderPlugin>() }));
 vi.mock("../plugins/provider-discovery.runtime.js", () => ({
@@ -30,21 +32,18 @@ async function catalogPlan(
   authStore: AuthProfileStore = { version: 1, profiles: {} },
   discoveryAuthConfig = cfg,
 ) {
+  const pluginMetadataSnapshot = createPluginMetadataSnapshotFixture({
+    plugins: [{ id: "ollama", providers: discovery.providers.map(({ id }) => id) }],
+  });
   const plan = await planModelsJsonForTest({
     cfg,
     discoveryAuthConfig,
     agentDir,
     env: {},
-    pluginMetadataSnapshot: createPluginMetadataSnapshotFixture({
-      plugins: [{ id: "ollama", providers: discovery.providers.map(({ id }) => id) }],
-    }),
+    pluginMetadataSnapshot,
     authStore,
   });
-  const raw = plan.pluginCatalogWrites?.["plugins/ollama/catalog.json"];
-  const catalog = JSON.parse(expectDefined(raw, "Ollama writable plugin catalog")) as {
-    providers: { ollama: ModelProviderConfig };
-  };
-  return { plan, catalog: catalog.providers.ollama };
+  return { plan, pluginMetadataSnapshot };
 }
 
 const it = baseIt.extend<{ agentDir: string }>({
@@ -64,7 +63,7 @@ beforeAll(async () => {
       registrationMode: "discovery",
       registerProvider: (provider) => {
         if (provider.id === "ollama") {
-          discovery.providers.push(provider);
+          discovery.providers.push({ ...provider, pluginId: "ollama" });
         }
       },
     }),
@@ -124,7 +123,13 @@ it.for([
       );
     });
     vi.stubGlobal("fetch", withFetchPreconnect(fetchMock));
-    const { plan, catalog } = await catalogPlan(cfg, agentDir, authStore, discoveryAuthConfig);
+    const { plan } = await catalogPlan(cfg, agentDir, authStore, discoveryAuthConfig);
+    const raw = expectDefined(
+      plan.pluginCatalogWrites?.["plugins/ollama/catalog.json"],
+      "Ollama writable plugin catalog",
+    );
+    const { providers } = JSON.parse(raw) as { providers: { ollama: ModelProviderConfig } };
+    const catalog = providers.ollama;
     // The source-derived marker is not secret material, even with equal bytes.
     if (runtimeKey !== NON_ENV_SECRETREF_MARKER) {
       expect(JSON.stringify(plan)).not.toContain(runtimeKey);
@@ -135,7 +140,7 @@ it.for([
     // Explicit local catalogs select synthetic auth before profiles, but do not transmit it.
     const syntheticLocalAuth =
       owner === "profile" && explicitModels && baseUrl.startsWith("http://127.0.0.1");
-    expect(catalog.apiKey).toBe(syntheticLocalAuth ? "ollama-local" : NON_ENV_SECRETREF_MARKER);
+    expect(catalog.apiKey).toBeUndefined();
     expect(authorization).toEqual(
       syntheticLocalAuth ? [null, null] : [`Bearer ${runtimeKey}`, `Bearer ${runtimeKey}`],
     );
@@ -175,8 +180,16 @@ it("lists chat models pulled after setup, keeps setup model settings, and keeps 
   });
   vi.stubGlobal("fetch", withFetchPreconnect(fetchMock));
   const listedModels = async () => {
-    const { catalog } = await catalogPlan(cfg, agentDir);
-    return catalog.models.map(({ id, compat }) => ({ id, compat }));
+    const { plan, pluginMetadataSnapshot } = await catalogPlan(cfg, agentDir);
+    return ModelRegistry.fromCapturedSources(AuthStorage.inMemory(), "captured:models.json", {
+      config: cfg,
+      pluginMetadataSnapshot,
+      modelsJsonContents: null,
+      pluginCatalogs: plan.livePluginCatalogs ?? [],
+    })
+      .getAll()
+      .filter((row) => row.provider === "ollama")
+      .map(({ id, compat }) => ({ id, compat }));
   };
 
   expect(await listedModels()).toEqual([

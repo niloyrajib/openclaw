@@ -3,7 +3,7 @@ import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { asDateTimestampMs } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { parseSecretRef } from "../config/types.secrets.js";
+import { hasConfiguredSecretInput, parseSecretRef } from "../config/types.secrets.js";
 import type {
   PreparedAgentCredentialMode,
   PreparedAgentCredentialModes,
@@ -32,6 +32,31 @@ type ResolveAgentCredentialMapOptions = {
 };
 
 const AGENT_SECRET_REF_CONFIGURED_MARKER = "openclaw-secret-ref-configured";
+
+export function inlineCredentialProviderIds(config: OpenClawConfig) {
+  return Object.entries(config.models?.providers ?? {}).flatMap(([id, provider]) =>
+    hasConfiguredSecretInput(provider.apiKey) ? [normalizeProviderId(id)] : [],
+  );
+}
+
+export function liveCatalogProviderIds(
+  config: OpenClawConfig,
+  credentials: Readonly<AuthStorageData>,
+  selected: readonly string[] = [],
+) {
+  const ids = [
+    ...selected,
+    ...Object.entries(credentials).flatMap(([id, credential]) =>
+      credential.type === "api_key" && credential.key === AGENT_SECRET_REF_CONFIGURED_MARKER
+        ? []
+        : [id],
+    ),
+    ...(config.models?.mode === "replace" ? [] : inlineCredentialProviderIds(config)),
+  ];
+  return [...new Set(ids.map(normalizeProviderId).filter(Boolean))].toSorted((a, b) =>
+    a.localeCompare(b),
+  );
+}
 
 /** Records only credential modes whose secret material is usable by a prepared runtime owner. */
 export function resolveUsableAgentCredentialModes(

@@ -1,5 +1,6 @@
 import pLimit from "p-limit";
 import { withRemoteModelCatalogSnapshot } from "../model-catalog/remote-overlay.js";
+import { liveCatalogProviderIds } from "./agent-auth-credentials.js";
 import { createPreparedRuntimeAuthProfileUsageReader } from "./auth-profiles/runtime-snapshots.js";
 import {
   augmentPreparedModelCatalogWithAgentHarness,
@@ -38,9 +39,8 @@ import {
 import {
   createCatalogInventoryPublisher,
   listChangedPreparedCatalogProviders,
-  preparedProviderCatalogCredentials,
-  preparedProviderCatalogSource,
   prepareRetainedProviderCatalog,
+  recordProviderCoverage,
 } from "./prepared-model-runtime.catalog-source.js";
 import * as retry from "./prepared-model-runtime.discovery-retry.js";
 import {
@@ -100,6 +100,13 @@ export function createPersistentModelCatalogAccess(
   const project = (...args: Parameters<typeof projectInventory>) =>
     attempt.withRefreshStatus(projectInventory(...args));
   const publishInventory = createCatalogInventoryPublisher(params.inventoryOwner);
+  const credentialProviders = liveCatalogProviderIds(
+    params.agentFacts.input.config,
+    params.agentFacts.credentials,
+  ).map(normalizeProvider);
+  const discoveryProviders = [
+    ...new Set([...params.agentFacts.providerIds.map(normalizeProvider), ...credentialProviders]),
+  ];
   const {
     retainedInventory,
     providerSources,
@@ -107,7 +114,7 @@ export function createPersistentModelCatalogAccess(
     inventoryKey,
     nativeSource,
     pluginFingerprint,
-  } = prepareRetainedProviderCatalog(params, normalizeProvider, eligibleProviders, seedInventory);
+  } = prepareRetainedProviderCatalog(params, normalizeProvider, discoveryProviders, seedInventory);
   const attempt = createCatalogAttemptReporter(
     params.inventoryOwner,
     { key: inventoryKey, pluginFingerprint, credentials: params.agentFacts.credentials },
@@ -165,7 +172,7 @@ export function createPersistentModelCatalogAccess(
     catalog.authoritative = acquiredNative && !catalog.refreshFailed && catalog.authoritative;
     if (
       acquiredNative &&
-      eligibleProviders.every((provider) => nextInventory.providers.has(provider))
+      discoveryProviders.every((provider) => nextInventory.providers.has(provider))
     ) {
       markPreparedModelCatalogFull(catalog);
     }
@@ -242,23 +249,22 @@ export function createPersistentModelCatalogAccess(
       : undefined;
     return limitFullModelCatalogBuild(async () => {
       assertCurrent();
-      const providers = providerIds ?? eligibleProviders;
+      const providers = providerIds ?? discoveryProviders;
       const {
         modelCatalog: workerCatalog,
+        searchedProviderIds,
         configuredRuntimeModels,
         runtimeModels,
         providerExpiries,
       } = await worker.loadCatalog(providerIds, (error) => onFailure(error, providers), refresh);
       assertCurrent();
-      const scope = new Set(
-        (
-          providerIds ?? [
-            ...eligibleProviders,
-            ...workerCatalog.entries.map((entry) => entry.provider),
-            ...(workerCatalog.providerOutcomes ?? []).map((outcome) => outcome.provider),
-          ]
-        ).map(normalizeProvider),
-      );
+      // Configured and saved rows can be visible without their provider being searched.
+      const scope = new Set(searchedProviderIds.map(normalizeProvider));
+      if (!providerIds) {
+        for (const outcome of workerCatalog.providerOutcomes ?? []) {
+          scope.add(normalizeProvider(outcome.provider));
+        }
+      }
       const discoveredAuth = getPreparedModelFullCatalogAuth(workerCatalog);
       if (!discoveredAuth) {
         throw new Error("prepared model catalog worker omitted its auth generation");
@@ -277,45 +283,30 @@ export function createPersistentModelCatalogAccess(
               scope.has(normalizeProvider(provider)),
             )
           : workerCatalog,
-        new Map([...runtimeModels].filter(([provider]) => scope.has(normalizeProvider(provider)))),
+        providerIds
+          ? new Map(
+              [...runtimeModels].filter(([provider]) => scope.has(normalizeProvider(provider))),
+            )
+          : runtimeModels,
         retained,
         auth,
         normalizeProvider,
       );
-      const completedProviders = new Map(
-        [...scope].map((provider) => {
-          const source =
-            providerSources.get(provider) ??
-            preparedProviderCatalogSource(
-              params.agentFacts,
-              params.pluginGeneration,
-              provider,
-              normalizeProvider,
-            );
-          providerSources.set(provider, source);
-          const expiresAt = providerExpiries.get(provider);
-          const failed = workerCatalog.providerOutcomes?.some(
-            (outcome) =>
-              normalizeProvider(outcome.provider) === provider && outcome.status !== "ready",
-          );
-          return [
-            provider,
-            {
-              source,
-              // Record satisfied generation inputs; worker auth below owns account retention.
-              credentials: preparedProviderCatalogCredentials(
-                params.agentFacts,
-                provider,
-                normalizeProvider,
-              ),
-              ...retry.discoveryDeadline(failed, expiresAt, retained?.providers.get(provider)),
-              ...(legacyProviders.has(provider) ? { legacyAcquired: true } : {}),
-            },
-          ] as const;
-        }),
-      );
+      const { completedProviders, passiveProviderSources } = recordProviderCoverage({
+        catalog: workerCatalog,
+        searched: scope,
+        retainPassive: !providerIds,
+        providerExpiries,
+        legacyProviders,
+        previous: retained,
+        providerSources,
+        facts: params.agentFacts,
+        generation: params.pluginGeneration,
+        normalizeProvider,
+      });
       const acquired = {
         ...publication,
+        passiveProviderSources,
         ...(!providerIds ? { fullProviderDiscovery: true as const } : {}),
         key: inventoryKey,
         pluginFingerprint,
@@ -480,6 +471,7 @@ export function createPersistentModelCatalogAccess(
               nativeSource,
               providers: latestInventory?.providers ?? new Map(),
               discoveryOrigins: latestInventory?.discoveryOrigins ?? [],
+              passiveProviderSources: latestInventory?.passiveProviderSources,
               ...(latestInventory?.fullProviderDiscovery
                 ? { fullProviderDiscovery: true as const }
                 : {}),
@@ -576,24 +568,25 @@ export function createPersistentModelCatalogAccess(
     assertCurrent();
     // Expiry renews in the background: no pending check, and fresh sibling feeds stay valid.
     const refreshResponses = options.refresh === true && trigger === "request";
+    const requestedProviders = options.providerIds
+      ? [...new Set(options.providerIds.map(normalizeProvider))]
+      : discoveryProviders;
     if (
       !options.refresh &&
       !options.changedOnly &&
       published.catalog &&
       (options.providerIds || published.inventory?.fullProviderDiscovery) &&
-      eligibleProviders.every((provider) => published.inventory?.providers.has(provider))
+      requestedProviders.every((provider) => published.inventory?.providers.has(provider))
     ) {
       refreshExpiredModelCatalog();
       return await acquireNativeCatalog();
     }
-    const requestedProviders = [
-      ...new Set((options.providerIds ?? eligibleProviders).map(normalizeProvider)),
-    ];
     const providers = options.changedOnly
       ? listChangedPreparedCatalogProviders(
           params.agentFacts,
           normalizeProvider,
           providerSources,
+          credentialProviders,
           unretainedProviders,
           published.inventory,
           options.providerIds,

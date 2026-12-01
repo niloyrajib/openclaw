@@ -73,6 +73,7 @@ function catalogReadPool(): CatalogReadPool {
 export async function readPluginModelCatalogsInWorker(
   input: PluginModelCatalogReadInput,
   signal: AbortSignal,
+  storeReader?: typeof import("../config/sessions/session-transcript-worker-runtime.js").readPluginCatalogsOnWarmStoreLane,
 ): Promise<PersistedPluginModelCatalog[]> {
   const { timeoutMs } = await readSqliteInspectionBudgetAsync("plugin catalog read", input.path);
   let catalogs: PersistedPluginModelCatalog[] = [];
@@ -80,25 +81,37 @@ export async function readPluginModelCatalogsInWorker(
     // SAFETY: The private catalog worker serializes this typed result; framing validates transport.
     catalogs = value as PersistedPluginModelCatalog[];
   });
-  const result = await catalogReadPool()
-    .run(input, {
+  // A running Gateway has already materialized session-store projections on an admitted
+  // read-only worker. Reuse that lane for the same agent database and the same catalog task.
+  // Inspection copies and retained code generations keep their dedicated endpoint.
+  const useStoreLane =
+    storeReader &&
+    !input.expectedIdentity &&
+    !captureRuntimeWorkerSource(resolveRuntimeProcessEntrypointUrl("pluginModelCatalogRead"))
+      .runtimeGeneration;
+  const receive = (value: unknown) => {
+    transfer.accept(value);
+  };
+  const read =
+    (useStoreLane ? storeReader(input, signal, timeoutMs, receive) : undefined) ??
+    catalogReadPool().run(input, {
       signal,
       timeoutMs,
       onRequest: async (value) => {
-        transfer.accept(value);
+        receive(value);
         return { input: null, timeoutMs };
       },
-    })
-    .catch((error: unknown) => {
-      if (
-        collectNestedErrorCandidates(error).some(
-          (cause) => cause instanceof Error && cause.name === "DataCloneError",
-        )
-      ) {
-        throw new PluginModelCatalogInputError(input, error);
-      }
-      throw error;
     });
+  const result = await read.catch((error: unknown) => {
+    if (
+      collectNestedErrorCandidates(error).some(
+        (cause) => cause instanceof Error && cause.name === "DataCloneError",
+      )
+    ) {
+      throw new PluginModelCatalogInputError(input, error);
+    }
+    throw error;
+  });
   if (result) {
     throw new Error(result.error);
   }
