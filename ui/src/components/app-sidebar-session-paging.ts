@@ -33,16 +33,9 @@ class SidebarSessionPages implements SidebarPagesState {
     revision: number;
     result: SessionsListResult;
   };
-  private scope: string;
   revision = 0;
 
-  constructor(readonly owner: SidebarPagesOwner) {
-    this.scope = this.listScope();
-  }
-
-  private listScope() {
-    return JSON.stringify(this.owner.sessionListQuery(this.owner.expandedAgentId()));
-  }
+  constructor(readonly owner: SidebarPagesOwner) {}
 
   query(group: string) {
     return { ...this.owner.sessionListQuery(this.owner.expandedAgentId()), group };
@@ -65,7 +58,6 @@ class SidebarSessionPages implements SidebarPagesState {
 
   /** The roster window plus every current group page, without held rows; roster rows win. */
   result(): SessionsListResult | null {
-    this.sync();
     const base = this.owner.sessionsResult;
     const pages = [...this.pages.keys()].map((group) => this.page(group)?.result);
     const merged = this.merged;
@@ -99,20 +91,16 @@ class SidebarSessionPages implements SidebarPagesState {
     return new Set(lists.flatMap((list) => list?.sessions.map((row) => row.key) ?? [])).size;
   }
 
-  /** Paging facts the sidebar shows. A new list query starts every section over. */
+  /** Paging facts the sidebar shows. */
   presentation() {
-    this.sync();
     return [this.owner.sessionsResult?.hasMore, this.revision];
   }
 
-  private sync(): void {
-    const scope = this.listScope();
-    if (scope !== this.scope) {
-      this.scope = scope;
-      this.status.clear();
-      this.held.clear();
-      this.revision += 1;
-    }
+  /** A new list query or grouping starts every section over. */
+  reset(): void {
+    this.status.clear();
+    this.held.clear();
+    this.revision += 1;
   }
 
   setStatus(sectionId: string, status?: string): void {
@@ -128,8 +116,7 @@ class SidebarSessionPages implements SidebarPagesState {
   retire(): void {
     this.pages.forEach((page) => page.stop());
     this.pages.clear();
-    this.status.clear();
-    this.held.clear();
+    this.reset();
   }
 }
 
@@ -299,13 +286,21 @@ export async function loadMoreSidebarSection(
     host.effectiveSessionsGrouping() === grouping &&
     sessions.isConnectionScopeCurrent(scope) &&
     query() === initialQuery;
-  const hold = (known: Set<string>) => {
+  const hold = (known: Set<string>, existing: Set<string>) => {
     if (!current()) {
       return;
     }
+    // A reply that lands after Cancel shows sections that did not exist, since no
+    // search end is left to reveal them.
+    const ended = !searching.has(sectionId);
     const found = rows().filter((row) => !known.has(row.key));
     for (const section of groupSidebarSessionRows(found, { grouping })) {
-      if (section.rows.length && section.id !== sectionId && !searching.has(section.id)) {
+      if (
+        section.rows.length &&
+        section.id !== sectionId &&
+        !searching.has(section.id) &&
+        !(ended && !existing.has(section.id))
+      ) {
         const held = pages.held.get(section.id) ?? new Set();
         section.rows.forEach((row) => held.add(row.key));
         pages.held.set(section.id, held);
@@ -315,7 +310,10 @@ export async function loadMoreSidebarSection(
     data.requestSessionDataUpdate();
   };
   const before = sections();
+  const limit = before.find((section) => section.id === sectionId)?.visibleLimit;
   const shown = () => new Set<string>(sections().map((section) => section.id));
+  // Held rows leave the projection a frame later, so new sections are those absent at the start.
+  const initial = shown();
   searching.add(sectionId);
   pages.setStatus(sectionId, "searching");
   let outcome: SidebarPagingOutcome = "cancelled";
@@ -324,8 +322,11 @@ export async function loadMoreSidebarSection(
     for (;;) {
       const previous = sidebarSectionResult(host, sectionId);
       const known = new Set(rows().map((row) => row.key));
+      const existing = shown();
       await Promise.race([
-        readSidebarPage(data, sidebarSectionSource(host, sectionId)).then(() => hold(known)),
+        readSidebarPage(data, sidebarSectionSource(host, sectionId)).then(() =>
+          hold(known, existing),
+        ),
         search.cancelled,
       ]);
       if (search.stopped || !current()) {
@@ -333,10 +334,9 @@ export async function loadMoreSidebarSection(
       }
       // Pages of hidden workers, pins and scheduled sessions do not end the search.
       const result = sidebarSectionResult(host, sectionId);
-      const visible = shown();
       outcome =
         total(sectionId) > total(sectionId, before) ||
-        [...pages.held.keys()].some((id) => !visible.has(id))
+        [...pages.held.keys()].some((id) => !initial.has(id))
           ? "found"
           : !result?.hasMore
             ? "end"
@@ -350,9 +350,8 @@ export async function loadMoreSidebarSection(
   } finally {
     searching.delete(sectionId);
     if (outcome !== "cancelled") {
-      const visible = shown();
       for (const id of pages.held.keys()) {
-        if (!visible.has(id)) {
+        if (!initial.has(id)) {
           released.push(id);
           pages.held.delete(id);
         }
@@ -368,7 +367,13 @@ export async function loadMoreSidebarSection(
     );
   }
   const section = sections().find((entry) => entry.id === sectionId);
-  if (outcome === "found" && section && section.totalRowCount > total(sectionId, before)) {
+  // Collapse during the search keeps the section collapsed.
+  if (
+    outcome === "found" &&
+    section &&
+    section.visibleLimit === limit &&
+    section.totalRowCount > total(sectionId, before)
+  ) {
     host.setVisibleSessionLimit(sectionId, section.visibleLimit + SIDEBAR_SESSION_PAGE_SIZE);
   }
   return released.length > 0;
