@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { getRuntimeConfig } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { hasErrnoCode } from "../infra/errno.js";
+import { SqliteWorkerBroker } from "../infra/sqlite-worker-broker.js";
+import type { LoggingOperations } from "../infra/sqlite-worker-logging.test-support.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import {
   createGatewayConfigPath,
@@ -16,7 +17,7 @@ import { disconnectGatewayClient, startGatewayWithClient } from "./test-helpers.
 import { kernelGatewayTestStateOptions } from "./test-helpers.env.js";
 
 it(
-  "compares main and WAL scheduler logs across an accepted file reload",
+  "updates one retained SQLite worker across accepted file reloads",
   { timeout: 240_000 },
   async () => {
     const options = kernelGatewayTestStateOptions("log-reload-worker");
@@ -55,35 +56,29 @@ it(
             throw error;
           }
         };
-        const main = (line: string) => line.includes("running event-loop-health");
-        const wal = (line: string) => /running sqlite-wal:\d+:tick/.test(line);
+        const broker = new SqliteWorkerBroker();
         const accepted = (line: string) =>
           /config source revision \d+ accepted \(file\)/.test(line);
         try {
           gateway = await startGatewayWithClient({ cfg, configPath, token });
           await gateway.server.startupSettled;
-          const client = gateway.client;
-          console.log("PROOF gateway", JSON.stringify({ pid: process.pid, port: gateway.port }));
-          const phase = async (label: string, seconds: number) => {
-            const offset = (await readLines()).length;
-            for (let elapsed = 0; elapsed < seconds; elapsed += 5) {
-              // A normal local write gives the WAL checkpoint timer work in each phase.
-              await client.request("sessions.create", { agentId: "main" });
-              await delay(5_000);
-            }
-            const lines = (await readLines()).slice(offset);
-            const counts = { main: lines.filter(main).length, wal: lines.filter(wal).length };
-            console.log(
-              "PROOF window",
-              JSON.stringify({ label, startedAfterLine: offset, ...counts }),
-            );
-            for (const line of lines.filter((entry) => main(entry) || wal(entry)).slice(0, 10)) {
-              console.log(
-                "PROOF raw",
-                line.replaceAll(/"hostname":"[^"]*"/g, '"hostname":"<redacted>"'),
-              );
-            }
-            return counts;
+          const databasePath = path.join(home.tempHome, "fixture.sqlite");
+          const logFile = path.join(home.tempHome, "worker.log");
+          await writeFile(databasePath, "");
+          const worker = await broker.open<LoggingOperations>({
+            moduleUrl: new URL("../infra/sqlite-worker-logging.test-support.ts", import.meta.url),
+            databasePath,
+            input: { logFile, level: "debug", correlateOperations: true },
+          });
+          if (!worker) {
+            throw new Error("Expected fixture worker to open");
+          }
+          const phase = async (label: string) => {
+            const result = await worker.execute({ type: "echo", input: label });
+            expect(result.value).toBe(label);
+            expect(result.threadId).toBeGreaterThan(0);
+            console.log("PROOF worker acknowledged", JSON.stringify(result));
+            return result.threadId;
           };
           const change = async (level: "info" | "debug") => {
             const offset = (await readLines()).length;
@@ -112,33 +107,41 @@ it(
               line?.replaceAll(/"hostname":"[^"]*"/g, '"hostname":"<redacted>"'),
             );
           };
-          const before = await phase("debug-before", 25);
+          const before = await phase("debug-before");
           await change("info");
-          const during = await phase("info", 25);
+          expect(await phase("info-phase")).toBe(before);
           await change("debug");
-          const after = await phase("debug-after", 25);
-          expect(before.main, "main debug baseline must be observable").toBeGreaterThan(0);
-          expect(after.main, "main debug after restoration must be observable").toBeGreaterThan(0);
-          expect(during.main, "main debug should stop at info").toBe(0);
-          expect(before.wal, "WAL baseline not observable: proof inconclusive").toBeGreaterThan(0);
-          expect(
-            after.wal,
-            "WAL not observable after restoration: proof inconclusive",
-          ).toBeGreaterThan(0);
-          expect(during.wal, "WAL debug should stop at info").toBe(0);
+          expect(await phase("debug-after")).toBe(before);
+          // Closing drains the worker's queued file writes before checking absence.
+          await worker.close();
+          const messages = (await readFile(logFile, "utf8"))
+            .trim()
+            .split("\n")
+            .map((line): { message: string } => JSON.parse(line))
+            .map(({ message }) => message)
+            .filter((message) => message.startsWith("worker fixture execute "));
+          console.log("PROOF worker debug records", JSON.stringify(messages));
+          expect(messages).toEqual([
+            "worker fixture execute debug-before",
+            "worker fixture execute debug-after",
+          ]);
         } finally {
           try {
-            if (gateway) {
-              try {
-                await disconnectGatewayClient(gateway.client);
-              } finally {
-                await gateway.server.close({ reason: "logging hot-reload proof complete" });
-              }
-              console.log("PROOF teardown gateway closed");
-            }
+            await broker.close();
           } finally {
-            await removeGatewayTempHome(home.tempHome);
-            home.envSnapshot.restore();
+            try {
+              if (gateway) {
+                try {
+                  await disconnectGatewayClient(gateway.client);
+                } finally {
+                  await gateway.server.close({ reason: "logging hot-reload proof complete" });
+                }
+                console.log("PROOF teardown gateway closed");
+              }
+            } finally {
+              await removeGatewayTempHome(home.tempHome);
+              home.envSnapshot.restore();
+            }
           }
         }
       },
