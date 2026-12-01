@@ -7,8 +7,9 @@ export type LoggingOperations = { echo: { input: string; output: { value: string
 // The fixture exercises worker messaging and logging without native database work.
 export function createSqliteWorkerBackend(input: {
   logFile: string;
+  level?: "debug";
 }): SqliteWorkerBackend<LoggingOperations> {
-  setLoggerOverride({ file: input.logFile, consoleStyle: "compact" });
+  setLoggerOverride({ file: input.logFile, level: input.level, consoleStyle: "compact" });
   const log = createSubsystemLogger("state/sqlite");
   log.debug("worker fixture open");
   return {

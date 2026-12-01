@@ -141,6 +141,7 @@ export type SqliteWorkerRequest = {
   id: number;
   actor: number;
   postgresPool?: PostgresPoolEndpoints;
+  fileLogLevel?: Int32Array<SharedArrayBuffer>;
   stateContext?: SqliteWorkerStateContext;
   operationAdmission?: MessagePort;
   databaseAdmissionDeadlineAtMs?: number;
