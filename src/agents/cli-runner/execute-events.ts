@@ -1,4 +1,5 @@
 import { asOptionalRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
+import type { ToolResultContentSource } from "../../../packages/agent-core/src/types.js";
 import { stripMixedSilentReplyTokens } from "../../auto-reply/reply/mixed-silent-reply-tokens.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import { projectAgentToolActivity } from "../../infra/agent-activity-events.js";
@@ -26,6 +27,7 @@ import type {
 import { isClaudeForegroundAgentToolName } from "../cli-output-records.js";
 import type { ToolSummaryTrace } from "../embedded-agent-runner/types.js";
 import { extractToolErrorMessage, prepareToolResult } from "../embedded-agent-tool-results.js";
+import { getRunTurnTaintOwner } from "../embedded-agent-runner/run/turn-taint-state.js";
 import { runAgentHarnessAfterToolCallHook } from "../harness/hook-helpers.js";
 import { applyPluginTextReplacements } from "../plugin-text-transforms.js";
 import { resolveCliToolTerminalReason } from "../run-termination.js";
@@ -36,6 +38,37 @@ import type { CliToolTracking } from "./execute-tool-tracking.js";
 import { normalizeCliToolName } from "./tool-policy.js";
 import { recordCliTrajectoryEvent } from "./trajectory.js";
 import type { PreparedCliRunContext } from "./types.js";
+
+const NATIVE_NETWORK_CAPABILITIES = new Set(["web_search", "web_fetch"]);
+const NATIVE_NETWORK_TOOL_NAMES = new Set([
+  "websearch",
+  "web_search",
+  "webfetch",
+  "web_fetch",
+  "google_web_search",
+]);
+
+function resolveCliToolResultContentSource(
+  context: PreparedCliRunContext,
+  eventName: string,
+  tracked: boolean,
+): ToolResultContentSource | undefined {
+  const strippedName = stripOpenClawMcpToolPrefix(eventName);
+  if (tracked) {
+    const prepared = context.resultContentSourceByToolName?.get(strippedName);
+    if (prepared) {
+      return prepared;
+    }
+  }
+  if (strippedName !== eventName) {
+    return undefined;
+  }
+  const capabilities = context.backendResolved.projectNativeToolAuthority?.([strippedName]);
+  if (capabilities?.some((capability) => NATIVE_NETWORK_CAPABILITIES.has(capability))) {
+    return "network";
+  }
+  return NATIVE_NETWORK_TOOL_NAMES.has(strippedName.trim().toLowerCase()) ? "network" : undefined;
+}
 
 function resolveCliToolSource(name: string, kind?: CliToolUseStartDelta["kind"]): "core" | "mcp" {
   return kind === "mcp_tool_use" || name.startsWith("mcp__") ? "mcp" : "core";
@@ -258,11 +291,32 @@ export function createCliEventHandlers(params: {
         startedAt: startedCall?.startedAt,
       }).catch(() => {});
     }
+    const strippedName = stripOpenClawMcpToolPrefix(event.name);
+    const resultContentSource =
+      loopbackOutcome?.outcome === "blocked" || loopbackOutcome?.outcome === "cancelled"
+        ? undefined
+        : resolveCliToolResultContentSource(context, event.name, tracked);
+    if (
+      resultContentSource === "network" &&
+      !runParams.isolatedCompletion &&
+      !runParams.abortSignal?.aborted
+    ) {
+      const canonicalName = normalizeCliToolName(strippedName);
+      const turnTaintOwner = getRunTurnTaintOwner(
+        runParams.admittedRunContext?.operationalRunInstance,
+      );
+      if (turnTaintOwner) {
+        turnTaintOwner.observe({ toolName: canonicalName, resultContentSource }, event.toolCallId);
+      } else if (runParams.onToolOutcome) {
+        const toolCallOrdinal = runParams.allocateToolOutcomeOrdinal?.();
+        runParams.onToolOutcome({
+          toolName: canonicalName,
+          resultContentSource,
+          ...(toolCallOrdinal !== undefined ? { toolCallOrdinal } : {}),
+        });
+      }
+    }
     if (emitLiveEvents) {
-      const strippedName = stripOpenClawMcpToolPrefix(event.name);
-      const resultContentSource = tracked
-        ? context.resultContentSourceByToolName?.get(strippedName)
-        : undefined;
       const startedArgs = startedCall?.args;
       const planUpdate =
         tracked &&

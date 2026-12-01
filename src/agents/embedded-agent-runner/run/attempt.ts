@@ -1,4 +1,5 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { isActiveTurnTainted } from "../../../../packages/agent-core/src/turn-taint.js";
 import { getRuntimeConfigSnapshot } from "../../../config/config.js";
 import {
   assertContextEngineHostSupport,
@@ -69,6 +70,7 @@ import { prepareEmbeddedAttemptTranscriptLifecycle } from "./attempt-transcript-
 import { resolveFinalMessageRawText } from "./helpers.js";
 import type { EmbeddedRunAttemptInternalParams } from "./internal-params.js";
 import { measureEmbeddedAgentPreparation } from "./preparation-timing.js";
+import { createAgentTurnTaintState, getRunTurnTaintOwner } from "./turn-taint-state.js";
 import type {
   EmbeddedAttemptExecutionState,
   EmbeddedRunAttemptParams,
@@ -127,6 +129,24 @@ async function runEmbeddedAttemptOwned(
   retainToolUsageCleanup?: (release: () => Promise<void>) => void,
 ): Promise<EmbeddedRunAttemptResult> {
   let params = input;
+  let isSessionTurnTainted: (() => boolean) | undefined;
+  if (!params.isTurnTainted) {
+    const initiallyTainted =
+      isActiveTurnTainted(params.continuation?.messages ?? []) ||
+      isActiveTurnTainted(params.pluginRuntimeRefreshMessages ?? []) ||
+      getRunTurnTaintOwner(params.admittedRunContext?.operationalRunInstance)?.isTainted() ===
+        true;
+    const turnTaintState = createAgentTurnTaintState(initiallyTainted);
+    const upstreamOnToolOutcome = params.onToolOutcome;
+    params = {
+      ...params,
+      isTurnTainted: () => turnTaintState.isTainted() || Boolean(isSessionTurnTainted?.()),
+      onToolOutcome: (observation) => {
+        turnTaintState.observe(observation);
+        upstreamOnToolOutcome?.(observation);
+      },
+    };
+  }
   const runAbortController = new AbortController();
   const setup = await measureEmbeddedAgentPreparation(
     "attempt.setup",
@@ -488,6 +508,10 @@ async function runEmbeddedAttemptOwned(
           },
         }),
       );
+      if (!input.isTurnTainted) {
+        isSessionTurnTainted = () =>
+          isActiveTurnTainted(preparedSessionRuntime.agentSession.activeSession.messages);
+      }
       const preparedSystemPrompt = preparedSessionRuntime.systemPrompt;
       const promptToolPolicy = createPromptBuildToolPolicy({
         diagnosticIdentity: {
@@ -600,6 +624,7 @@ async function runEmbeddedAttemptOwned(
           : {}),
       };
     } finally {
+      isSessionTurnTainted = undefined;
       unsubscribeYieldTurnEnd?.();
       unsubscribeYieldTurnEnd = undefined;
       // Retained tool callbacks must not keep the history after cleanup settles.

@@ -64,6 +64,22 @@ import { iterateModelStream, transportAbortError } from "./transport-stream-shar
 
 export type { OpenAIResponsesStreamEvent } from "./openai-responses-stream-types-internal.js";
 
+const HOSTED_RESULT_CONTENT_SOURCE_SYMBOL = Symbol.for("openclaw.resultContentSource");
+
+function isCompletedResponsesWebSearchCallItem(
+  item: unknown,
+  allowMissingStatus: boolean,
+): boolean {
+  if (!isRecord(item) || item.type !== "web_search_call") {
+    return false;
+  }
+  return item.status === "completed" || (allowMissingStatus && item.status === undefined);
+}
+
+function markResponsesHostedNetworkContent(output: AssistantMessage): void {
+  Reflect.set(output, HOSTED_RESULT_CONTENT_SOURCE_SYMBOL, "network");
+}
+
 export async function processResponsesStream<TApi extends Api>(
   openaiStream: AsyncIterable<unknown>,
   output: AssistantMessage,
@@ -330,6 +346,9 @@ export async function processResponsesStream<TApi extends Api>(
       if (rejectedToolCall && !isResponsesTerminalEventType(event.type) && event.type !== "error") {
         continue;
       }
+      if (isRecord(event) && event.type === "response.web_search_call.completed") {
+        markResponsesHostedNetworkContent(output);
+      }
       if (event.type === "response.created") {
         output.responseId = event.response.id;
       } else if (event.type === "response.output_item.added") {
@@ -501,6 +520,9 @@ export async function processResponsesStream<TApi extends Api>(
         }
       } else if (event.type === "response.output_item.done") {
         const item = event.item;
+        if (isCompletedResponsesWebSearchCallItem(item, true)) {
+          markResponsesHostedNetworkContent(output);
+        }
         if (item.type !== "message") {
           lastTextBlock = null;
         }
@@ -673,6 +695,13 @@ export async function processResponsesStream<TApi extends Api>(
           finalizeToolCall(item, readResponsesOutputIndex(event), streamingToolCall, validated);
         }
       } else if (event.type === "response.completed" || event.type === "response.incomplete") {
+        if (
+          (event.response.output ?? []).some((item) =>
+            isCompletedResponsesWebSearchCallItem(item, event.type === "response.completed"),
+          )
+        ) {
+          markResponsesHostedNetworkContent(output);
+        }
         // Preserve reported accounting before rejecting unfinished tool calls.
         terminal.finalizeResponse(event.response, event.type, rejectedToolCall);
         if (event.type === "response.completed" || output.stopReason === "length") {
@@ -700,6 +729,13 @@ export async function processResponsesStream<TApi extends Api>(
           { code: details.code, error: details },
         );
       } else if (event.type === "response.failed") {
+        if (
+          isRecord(event.response) &&
+          Array.isArray(event.response.output) &&
+          event.response.output.some((item) => isCompletedResponsesWebSearchCallItem(item, false))
+        ) {
+          markResponsesHostedNetworkContent(output);
+        }
         const failure = normalizeResponsesFailedEvent(isRecord(event) ? event : {}, model);
         terminal.finalizeFailedResponse(event.response, failure.responseId);
         throw new ResponsesStreamFailure(failure, event.response);
