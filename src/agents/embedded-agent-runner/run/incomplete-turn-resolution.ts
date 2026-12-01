@@ -294,6 +294,7 @@ interface YieldContinuationAttempt {
   runtimeContinuationStarted?: boolean;
   yieldMessageWaitRegistered?: boolean;
   yieldExecWakeArmed?: boolean;
+  yieldTaskChildrenPending?: boolean;
   messagingToolSentTexts?: readonly string[];
   messagingToolSentMediaUrls?: readonly string[];
   messagingToolSentTargets?: readonly MessagingToolSend[];
@@ -313,6 +314,8 @@ export function hasRunContinuationEvidence(attempt: YieldContinuationAttempt): b
     attempt.yieldMessageWaitRegistered === true ||
     // Set only when the yield claim armed a command; a "running" exec result alone is not a wake.
     attempt.yieldExecWakeArmed === true ||
+    // The yield claim verified a retained wake-armed task child that resumes this run.
+    attempt.yieldTaskChildrenPending === true ||
     hasAsyncActivity(attempt.toolMetas)
   );
 }

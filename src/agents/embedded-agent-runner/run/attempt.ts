@@ -294,6 +294,7 @@ async function runEmbeddedAttemptOwned(
           yieldResumesInPlace = options?.resumesInPlace === true;
           // An armed command still resumes the chat if a later yield of this turn arms none.
           yieldExecWakeArmed ||= options?.execWakeArmed === true;
+          yieldTaskChildrenPending ||= options?.taskChildrenPending === true;
           if (options?.terminal) {
             runAbortController.abort(options.terminal);
             abortTerminalYield?.(options.terminal);
@@ -337,6 +338,7 @@ async function runEmbeddedAttemptOwned(
     let yieldMessageWaitRegistered: boolean | undefined;
     let yieldResumesInPlace = false;
     let yieldExecWakeArmed = false;
+    let yieldTaskChildrenPending = false;
     let yieldAbortSettled: Promise<void> | null = null;
     let abortTerminalYield: ((reason: unknown) => void) | undefined;
     const preparedBundleTools = await prepare("attempt.bundle-tools", () =>
@@ -474,6 +476,7 @@ async function runEmbeddedAttemptOwned(
                 yieldAcknowledgment = undefined;
                 yieldMessageWaitRegistered = undefined;
                 yieldExecWakeArmed = false;
+                yieldTaskChildrenPending = false;
                 return;
               }
               // Keep sibling execution and authority live until their results settle.
@@ -561,6 +564,7 @@ async function runEmbeddedAttemptOwned(
             yieldAcknowledgment,
             yieldMessageWaitRegistered,
             yieldExecWakeArmed,
+            yieldTaskChildrenPending,
           }),
           setToolSearchCatalogExecutor: (executor) => {
             toolSearchCatalogExecutor = executor;
