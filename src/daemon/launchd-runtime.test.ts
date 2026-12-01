@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { parseLaunchctlJob } from "./launchctl-job.js";
 import { execLaunchctl } from "./launchd-exec.js";
 import { LAUNCH_AGENT_EXIT_TIMEOUT_SECONDS } from "./launchd-plist.js";
 import { bootstrapLaunchAgentOrThrow, probeLaunchAgentState } from "./launchd-runtime.js";
@@ -30,6 +31,13 @@ it.each([
     { state: "stopped", runtime: { state: "waiting", lastExitReason: "exited" } },
   ],
   ["foreign job", job("\tstate = running\n\tpid = 4242", "gui/501/ai.openclaw.other"), unknownJob],
+  [
+    "running with a root-looking line in an environment value",
+    job(
+      "\tstate = running\n\tenvironment = {\n\t\tNOTES => notes\n\tstate = pending\n\t}\n\tpid = 4242",
+    ),
+    { state: "running", runtime: { state: "running", pid: 4242 } },
+  ],
   ["duplicate state", job("\tstate = running\n\tstate = waiting"), unknownJob],
   [
     "root PID after a nested PID",
@@ -45,6 +53,39 @@ it.each([
 ] as const)("reports %s", async (_name, stdout, expected) => {
   vi.mocked(execLaunchctl).mockResolvedValue(nativeExit(stdout));
   await expect(probeLaunchAgentState(target)).resolves.toEqual(expected);
+});
+
+it("reads the job's working directory after a multiline environment value", () => {
+  const notes = "saved output\n\tstate = pending\n\t}\n\tworking directory = /note\n\tdetails = {";
+  const stdout = job(
+    `\tstate = running\n\tenvironment = {\n\t\tNOTES => ${notes}\n\t}\n\tworking directory = /job`,
+  );
+  expect(parseLaunchctlJob(stdout, target, { NOTES: notes }).fields.get("working directory")).toBe(
+    "/job",
+  );
+});
+
+it.each([
+  ["a copied PID", "\tpid = 1234\n\tworking directory = /note\n\tdetails = {"],
+  ["a copied environment header", "\tworking directory = /note\n\tdefault environment = {"],
+])("keeps inherited diagnostics containing %s inconclusive", (_name, diagnostic) => {
+  const stdout = job(
+    `\tstate = running\n\tinherited environment = {\n\t\tNOTES => diagnostic\n\t}\n${diagnostic}\n\t}\n\tpid = 4242`,
+  );
+  const parsed = parseLaunchctlJob(stdout, target);
+  expect(parsed.ambiguousLocation).toBe(true);
+  expect(parsed.fields.get("working directory")).toBeUndefined();
+  expect(parsed.runtime).toEqual({ state: "running", pid: 4242 });
+});
+
+it("retains the PID and directory after an ordinary inherited environment", () => {
+  const stdout = job(
+    "\tstate = running\n\tinherited environment = {\n\t\tHOME => /Users/test\n\t}\n\tpid = 4242\n\tworking directory = /job",
+  );
+  const parsed = parseLaunchctlJob(stdout, target);
+  expect(parsed.ambiguousLocation).toBe(false);
+  expect(parsed.runtime.pid).toBe(4242);
+  expect(parsed.fields.get("working directory")).toBe("/job");
 });
 
 it.each([

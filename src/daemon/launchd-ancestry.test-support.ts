@@ -1,4 +1,5 @@
 import "./launchd-fs.mocks.test-support.js";
+import { statSync } from "node:fs";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import {
@@ -320,6 +321,20 @@ beforeEach(() => {
     }
   }
   launchctlSpawnSync.mockReset().mockImplementation((file: string, args: string[]) => {
+    if (file === "/usr/bin/stat") {
+      if (args[2] === "%d:%i") {
+        const identities = args.slice(3).map((name) => {
+          const stat = statSync(state.resolveFsPath!(name), {
+            bigint: true,
+            throwIfNoEntry: false,
+          });
+          return stat && `${stat.dev}:${stat.ino}`;
+        });
+        return { stdout: identities.join("\n"), status: identities.every(Boolean) ? 0 : 1 };
+      }
+      const mode = state.fileModes.get(args.at(-1) ?? "") ?? 0o644;
+      return { stdout: `0 ${mode.toString(8)}`, stderr: "", status: 0 };
+    }
     if (file === "/usr/bin/plutil") {
       const plist = state.files.get(args.at(-1) ?? "");
       return plist

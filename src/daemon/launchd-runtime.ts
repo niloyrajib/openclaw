@@ -15,7 +15,11 @@ import {
 import { sleep } from "../utils.js";
 import { GATEWAY_SERVICE_KIND } from "./constants.js";
 import { resolveGatewayServiceProbeHosts } from "./gateway-service-probe-hosts.js";
-import { parseLaunchctlJob, type LaunchctlPrintInfo } from "./launchctl-job.js";
+import {
+  endOfMatchingLaunchctlValue,
+  parseLaunchctlJob,
+  type LaunchctlPrintInfo,
+} from "./launchctl-job.js";
 import {
   execLaunchctl,
   formatLaunchctlResultDetail,
@@ -32,6 +36,7 @@ import {
   resolveGeneratedEnvWrapperLayout,
 } from "./launchd-plist.js";
 import {
+  hasLaunchAgentPlistPermissions,
   resolveLaunchAgentPlistPath,
   resolveLaunchAgentEnvironmentReadOptions,
 } from "./launchd-service-files.js";
@@ -67,15 +72,26 @@ export type LoadedLaunchAgentState = GatewayServiceState & {
   };
 };
 
-function parseLoadedLaunchAgentEnvironment(block: string): Record<string, string> {
+function parseLoadedLaunchAgentEnvironment(
+  block: string,
+  staged?: Readonly<Record<string, string>>,
+): Record<string, string> {
   const environment = new Map<string, string>();
   // launchctl prints values verbatim, then writes one newline before the next entry or brace.
-  for (const entry of block.split(/(?=^\t\t\S+ => )/m).filter(Boolean)) {
-    const match = /^\t\t([A-Za-z_][A-Za-z0-9_]*) => (.*)\n$/s.exec(entry);
-    if (!match || environment.has(match[1]!)) {
+  const header = /\t\t([A-Za-z_][A-Za-z0-9_]*) => /y;
+  const separator = /\n(?=\t\t\S+ => )/g;
+  let offset = 0;
+  while (offset < block.length) {
+    header.lastIndex = offset;
+    const key = header.exec(block)?.[1];
+    if (!key || environment.has(key) || !block.endsWith("\n")) {
       throw new Error("Loaded LaunchAgent environment is unavailable.");
     }
-    environment.set(match[1]!, match[2]!);
+    const start = header.lastIndex;
+    // A matching staged value can contain a line that looks like another variable.
+    separator.lastIndex = endOfMatchingLaunchctlValue(block, start, key, staged) ?? start;
+    offset = separator.test(block) ? separator.lastIndex : block.length;
+    environment.set(key, block.slice(start, offset - 1));
   }
   return Object.fromEntries(environment);
 }
@@ -102,76 +118,148 @@ function launchAgentPrintMatchesEnvironment(
   environment: Record<string, string>,
   label: string,
 ): boolean {
-  const observed = parseLoadedLaunchAgentEnvironment(block);
+  const observed = parseLoadedLaunchAgentEnvironment(block, environment);
   const expected = withLaunchAgentEnvironmentMetadata(environment, observed, label);
-  const remaining = new Set(Object.keys(environment));
-  let offset = 0;
-  // launchctl prints values verbatim. Consume each staged entry whole so a line
-  // inside its value cannot introduce another variable at the comparison boundary.
-  for (const key of Object.keys(observed)) {
-    if (!Object.hasOwn(expected, key)) {
-      continue;
-    }
-    const entry = `\t\t${key} => ${expected[key]}\n`;
-    if (block.startsWith(entry, offset)) {
-      offset += entry.length;
-      remaining.delete(key);
-    }
-  }
-  return offset === block.length && remaining.size === 0;
+  return isDeepStrictEqual(observed, expected);
 }
 
-/** kickstart retains the registered executable, arguments and inline environment. */
-export function launchAgentNeedsReloadSync(env: GatewayServiceEnv, timeoutMs = 2_000): boolean {
+/** A kickstart retains the registered executable, arguments, working directory, and inline environment. */
+export function launchAgentNeedsReloadSync(
+  env: GatewayServiceEnv,
+  deadline?: GatewayServiceControlArgs["deadline"],
+  warn: (message: string) => void = console.warn,
+): boolean {
   const label = resolveLaunchAgentLabel(env);
   const target = `${resolveLaunchAgentGuiDomain()}/${label}`;
-  const options = {
-    env: resolveServiceManagerEnv(),
-    encoding: "utf8" as const,
-    timeout: Math.max(1, Math.min(timeoutMs, 2_000)),
+  const managerEnv = resolveServiceManagerEnv();
+  const inspect = (file: string, args: string[], cwd?: string) => {
+    const remainingMs = deadline?.remainingMs() ?? 2_000;
+    deadline?.signal.throwIfAborted();
+    const result = spawnSync(file, args, {
+      cwd,
+      env: managerEnv,
+      encoding: "utf8",
+      timeout: Math.max(1, Math.min(2_000, Math.floor(remainingMs))),
+    });
+    // A synchronous call can exhaust the monotonic deadline before its timer fires.
+    if (deadline) {
+      deadline.remainingMs();
+      deadline.signal.throwIfAborted();
+    }
+    return result;
   };
-  const loaded = spawnSync("launchctl", ["print", target], options);
-  const plist =
-    loaded.status === 0 && !loaded.error
-      ? spawnSync(
-          "/usr/bin/plutil",
-          ["-convert", "json", "-o", "-", "--", resolveLaunchAgentPlistPath(env)],
-          options,
-        )
-      : undefined;
-  if (!plist || plist.error || plist.status !== 0) {
+  const loaded = inspect("launchctl", ["print", target]);
+  if (loaded.error || loaded.status !== 0) {
     return false;
   }
+  const plistPath = resolveLaunchAgentPlistPath(env);
+  const plist = inspect("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", plistPath]);
+  if (plist.error || plist.status !== 0) {
+    return false;
+  }
+  const definition = safeParseJsonRecord(plist.stdout);
+  if (definition?.Label !== label) {
+    return false;
+  }
+  const inline = definition.EnvironmentVariables ?? {};
+  const environment = isStringRecord(inline) ? inline : undefined;
+  let job: ReturnType<typeof parseLaunchctlJob>;
   try {
-    const job = parseLaunchctlJob(loaded.stdout, target);
-    const definition = safeParseJsonRecord(plist.stdout);
-    const args = definition?.ProgramArguments;
-    // Only a known difference reloads; otherwise kickstart, which needs no readable plist.
-    if (!isStringArray(args) || !args.length || !job.arguments?.length) {
-      return false;
-    }
-    const program = definition?.Program ?? args[0];
-    const loadedProgram = job.fields.get("program") ?? "";
-    if (
-      typeof program === "string" &&
-      path.isAbsolute(program) &&
-      path.isAbsolute(loadedProgram) &&
-      program !== loadedProgram
-    ) {
-      return true;
-    }
-    if (!isDeepStrictEqual(args, job.arguments)) {
-      return true;
-    }
-    const environment = definition?.EnvironmentVariables ?? {};
-    return (
-      job.environment !== undefined &&
-      isStringRecord(environment) &&
-      !launchAgentPrintMatchesEnvironment(job.environment, environment, label)
-    );
+    job = parseLaunchctlJob(loaded.stdout, target, environment);
   } catch {
     return false;
   }
+  const registeredPath = job.fields.get("path");
+  if (
+    job.ambiguousLocation ||
+    !/\n\}\s*$/.test(loaded.stdout) ||
+    !registeredPath ||
+    !path.isAbsolute(registeredPath)
+  ) {
+    return false;
+  }
+  if (registeredPath !== plistPath) {
+    // A HOME alias can name the same directory and file. A separate global
+    // LaunchAgent must keep its own registration, even if its label matches.
+    const source = inspect("/usr/bin/stat", [
+      "-L",
+      "-f",
+      "%d:%i",
+      path.dirname(registeredPath),
+      path.dirname(plistPath),
+      registeredPath,
+      plistPath,
+    ]);
+    const identities = source.status === 0 && source.stdout.trimEnd().split("\n");
+    if (
+      !identities ||
+      identities.length !== 4 ||
+      !identities.every(Boolean) ||
+      identities[0] !== identities[1] ||
+      identities[2] !== identities[3]
+    ) {
+      return false;
+    }
+  }
+  const args = definition.ProgramArguments;
+  // Only a known difference reloads; otherwise kickstart, which needs no readable plist.
+  if (!isStringArray(args) || !args.length || !job.arguments?.length) {
+    return false;
+  }
+  const loadedDirectory = job.fields.get("working directory") ?? "/";
+  const workingDirectory = definition.WorkingDirectory ?? "/";
+  const directoryChanged = workingDirectory !== loadedDirectory;
+  const program = definition.Program ?? args[0];
+  const loadedProgram = job.fields.get("program") ?? "";
+  const programChanged =
+    typeof program === "string" &&
+    path.isAbsolute(program) &&
+    path.isAbsolute(loadedProgram) &&
+    program !== loadedProgram;
+  try {
+    const changed =
+      directoryChanged ||
+      programChanged ||
+      !isDeepStrictEqual(args, job.arguments) ||
+      (job.environment !== undefined &&
+        environment !== undefined &&
+        !launchAgentPrintMatchesEnvironment(job.environment, environment, label));
+    if (!changed) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  // Verify the edited directory before bootout. A separate launch root cannot
+  // be inspected in the caller's namespace.
+  const cwd =
+    directoryChanged &&
+    typeof workingDirectory === "string" &&
+    path.isAbsolute(workingDirectory) &&
+    !workingDirectory.includes("\0") &&
+    path.isAbsolute(loadedDirectory) &&
+    (definition.RootDirectory === undefined || definition.RootDirectory === "/")
+      ? workingDirectory
+      : undefined;
+  if (!directoryChanged || cwd !== undefined) {
+    const probe = inspect("/usr/bin/stat", ["-L", "-f", "%u %Lp", plistPath], cwd);
+    const metadata = probe.status === 0 && /^(\d+) ([0-7]+)\s*$/.exec(probe.stdout);
+    if (metadata) {
+      if (hasLaunchAgentPlistPermissions(Number(metadata[1]), Number.parseInt(metadata[2]!, 8))) {
+        return true;
+      }
+      warn(
+        `Restart will use the registered job. Before retrying, move any inline secrets to an owner-only environment file loaded by the service. Then ensure ${plistPath} is owned by the service user or root and has mode 0644.`,
+      );
+      return false;
+    }
+  }
+  warn(
+    directoryChanged
+      ? `Could not verify WorkingDirectory in ${plistPath}. Restart will use the registered directory. Check that the LaunchAgent can enter the edited directory.`
+      : `Could not verify ${plistPath}. Restart will use the registered job.`,
+  );
+  return false;
 }
 
 /** Observe the discovered job's loaded command and runtime without granting lifecycle authority. */
