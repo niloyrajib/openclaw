@@ -223,7 +223,7 @@ openclaw doctor --fix --full-integrity-check
 
 The default can miss an index/table mismatch in an untouched table. Explicit
 verification, recovery, and compaction keep their existing checks. See
-[migration integrity checks](/install/updating#migration-integrity-checks) for
+[migration integrity checks](/install/updating/implementation-background#migration-integrity-checks) for
 the coverage and installed-updater boundary.
 
 Native release updates settle at Gateway readiness without running a post-activation
@@ -418,7 +418,9 @@ improvements**; refresh them before expiration to avoid an interruption. After
 an accepted OAuth refresh, Doctor reports the remaining credential state rather
 than the pre-refresh warning. Normal Doctor combines identical credential findings
 across checked stores and names stores only when the finding affects a subset.
-Read-only JSON and lint reports retain each store's path. See [OAuth](/concepts/oauth).
+On PostgreSQL, `doctor --repair` checks agent-local credentials even when no
+`auth.order` is configured. Read-only JSON and lint reports retain each store's
+path. See [OAuth](/concepts/oauth).
 
 Browser findings distinguish missing executables, launch prerequisites, and
 unsupported Chrome versions from optional setup. Healthy browser and manual
