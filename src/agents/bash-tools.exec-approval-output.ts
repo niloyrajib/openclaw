@@ -37,6 +37,7 @@ export function buildExecApprovalDeniedToolResult(
       status: "failed",
       exitCode: null,
       failureKind,
+      code: "SYSTEM_RUN_DENIED",
       durationMs: 0,
       aggregated: text,
       timedOut: false,
