@@ -60,6 +60,8 @@ const enRoles = {
     summaryInvitedTurns: "Their turns run with {permission} permission and {count} tools",
     summaryView: "Read every session, never send",
     summarySuggest: "Read every session and suggest messages",
+    summaryNoWrite:
+      "Gateway permissions do not allow this role to work in other people’s sessions.",
     summaryWrite: "Work in anyone’s session, like its owner",
     summaryPrivate: "Drafts and incognito sessions stay private",
     peopleHeading: "People with this role",
