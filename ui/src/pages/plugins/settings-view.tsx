@@ -19,7 +19,12 @@ import { Switch } from "../../components/solid/switch.tsx";
 import type { JsonSchema } from "../../lib/config-form-utils.ts";
 import { configSecretFields } from "../../lib/config/config-secret-fields.ts";
 import { formatUiError, formatUiExternalText } from "../../lib/format-error.ts";
-import type { PluginDiscoveryDetailResult, PluginsInspectResult } from "../../lib/plugins/index.ts";
+import type {
+  PluginCatalogItem,
+  PluginDiscoveryDetailResult,
+  PluginsInspectResult,
+} from "../../lib/plugins/index.ts";
+import type { SelectedPlugin } from "../../lib/plugins/selected-plugin.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { renderPluginReadme } from "./catalog-detail.tsx";
 import { renderPluginDetailShell as PluginDetailShell } from "./detail-shell.tsx";
@@ -116,6 +121,7 @@ export type DetailProps = SharedProps &
     };
     onOpenTool?: (tool: PluginToolPreview) => void;
     settingsHref?: string;
+    preview?: SelectedPlugin;
     inspection: PluginsInspectResult | null;
     inspectionRead: PluginDetailRead;
     catalog?: PluginDiscoveryDetailResult;
@@ -235,7 +241,6 @@ function PluginNotices(props: DetailProps) {
   return (
     <>
       {props.error ? <PluginRetryError error={props.error} onRetry={props.onRefresh} /> : null}
-      <PluginInspectionStatus {...props} />
       {plugin()?.error ? (
         <InlineAlert tone="danger">{formatUiExternalText(plugin()!.error!)}</InlineAlert>
       ) : null}
@@ -252,11 +257,16 @@ export function renderPluginSettingsDetail(props: DetailProps): JSX.Element {
     configUnsupportedPaths: analysis().unsupportedPaths,
     configSecretFields: configSecretFields(props.settingsContext),
   }));
-  const plugin = createMemo(() =>
-    props.result?.plugins.find((entry) => entry.id === props.pluginId),
+  const confirmed = createMemo(() =>
+    props.result?.plugins.find((entry) => entry.id === props.pluginId && entry.installed),
   );
+  const preview = () =>
+    !props.result && props.tab === "readme" && props.preview?.plugin.id === props.pluginId
+      ? props.preview.plugin
+      : undefined;
+  const plugin = () => confirmed() ?? preview();
   const canConnectProvider = () =>
-    plugin()?.enabled &&
+    confirmed()?.enabled &&
     props.presentedEnabled?.(props.pluginId) !== false &&
     !props.busy[pluginRowKey(props.pluginId)] &&
     !props.installProgress;
@@ -272,11 +282,11 @@ export function renderPluginSettingsDetail(props: DetailProps): JSX.Element {
         <SettingsPage carapace={true}>
           <PluginRetryError error={props.error} onRetry={props.onRefresh} />
         </SettingsPage>
-      ) : !props.result ? (
+      ) : !props.result && !plugin() ? (
         <SettingsPage carapace={true}>
           <SettingsLoadingSkeleton rows={5} carapace={true} />
         </SettingsPage>
-      ) : !plugin()?.installed ? (
+      ) : !plugin() ? (
         <SettingsPage carapace={true}>
           <a
             class="btn btn--sm oc-action oc-action-secondary plugins-settings-back"
@@ -293,6 +303,7 @@ export function renderPluginSettingsDetail(props: DetailProps): JSX.Element {
       ) : props.tab === "configuration" ? (
         <SettingsPage wide={true} carapace={true}>
           <PluginNotices {...props} />
+          <PluginInspectionStatus {...props} />
           <PluginSettingsEditor
             model={model()}
             onConnectProvider={canConnectProvider() ? props.onConnectProvider : undefined}
@@ -306,16 +317,21 @@ export function renderPluginSettingsDetail(props: DetailProps): JSX.Element {
           />
         </SettingsPage>
       ) : (
-        <PluginOverview {...props} />
+        <PluginOverview {...props} plugin={plugin()!} confirmed={confirmed()} />
       )}
     </>
   );
 }
-function PluginOverview(props: DetailProps): JSX.Element {
-  const plugin = createMemo(() =>
-    props.result!.plugins.find((entry) => entry.id === props.pluginId)!,
+function PluginOverview(
+  props: DetailProps & {
+    plugin: SelectedPlugin["plugin"];
+    confirmed?: PluginCatalogItem;
+  },
+): JSX.Element {
+  const plugin = () => props.plugin;
+  const catalog = createMemo(() =>
+    props.confirmed ? (props.catalog ?? props.inspection?.catalog) : undefined,
   );
-  const catalog = createMemo(() => props.catalog ?? props.inspection?.catalog);
   const components = createMemo(() => props.inspection?.components);
   const mcpDescription = () => {
     const inspection = props.inspection;
@@ -344,6 +360,20 @@ function PluginOverview(props: DetailProps): JSX.Element {
       src: url ? props.catalogIconUrls?.[url] : undefined,
       loading: Boolean(url && props.catalogIconLoading?.(url)),
     };
+  };
+  const installedIcon = () => {
+    const preview = props.preview;
+    return (
+      props.iconUrls[plugin().id] ??
+      (preview &&
+      plugin().hasIcon &&
+      plugin().id === preview.plugin.id &&
+      plugin().packageName === preview.plugin.packageName &&
+      plugin().version === preview.plugin.version
+        ? preview.iconUrl
+        : undefined) ??
+      catalogIcon().src
+    );
   };
   const authorIcon = () => {
     const url = catalog()?.detail.author?.imageUrl;
@@ -454,7 +484,7 @@ function PluginOverview(props: DetailProps): JSX.Element {
             registerIcon={props.registerIcon}
             slug={plugin().id}
             name={plugin().name}
-            iconUrl={props.iconUrls[plugin().id] ?? catalogIcon().src}
+            iconUrl={installedIcon()}
             onIconError={() => props.onIconError(plugin().id)}
             authorIconUrl={authorIcon().src}
             loading={
@@ -465,36 +495,29 @@ function PluginOverview(props: DetailProps): JSX.Element {
             }
           />
         }
-        identity={renderPluginPublisher(catalog(), props.inspection?.overview?.publisherName)}
-        recommendations={
-          <PluginRecommendedPrompts
-            id={plugin().id}
-            name={plugin().name}
-            prompts={
-              plugin().recommendedPrompts ??
-              props.inspection?.overview?.recommendedPrompts ??
-              catalog()?.detail.recommendedPrompts
-            }
-            iconUrl={props.iconUrls[plugin().id] ?? catalogIcon().src}
-            registerIcon={props.registerIcon}
-            onIconError={() => props.onIconError(plugin().id)}
-            busy={Boolean(props.busy[pluginRowKey(plugin().id)]) || props.promptBusy}
-            disabled={Boolean(props.promptBlockedReason)}
-            disabledReason={props.promptBlockedReason}
-            onSelect={props.onSelectPrompt}
-          />
+        identity={
+          props.confirmed
+            ? renderPluginPublisher(catalog(), props.inspection?.overview?.publisherName)
+            : undefined
         }
         titleAction={
           <Show
-            when={Boolean(props.installProgress)}
+            when={Boolean(props.confirmed && props.installProgress)}
             fallback={
               <PluginLifecycle
                 {...props}
-                signInServer={signInServer()}
-                settingsHref={props.settingsHref ?? "#configuration"}
+                canMutate={Boolean(props.confirmed) && props.canMutate}
+                onAskPlugin={props.confirmed ? props.onAskPlugin : undefined}
+                signInServer={props.confirmed ? signInServer() : undefined}
+                settingsHref={
+                  props.confirmed ? (props.settingsHref ?? "#configuration") : undefined
+                }
                 onSettings={() => props.onTabChange("configuration")}
                 plugin={plugin()}
-                enabled={props.presentedEnabled?.(plugin().id) ?? plugin().enabled}
+                state={props.confirmed?.state}
+                enabled={
+                  (props.confirmed && props.presentedEnabled?.(plugin().id)) ?? plugin().enabled
+                }
               />
             }
           >
@@ -508,18 +531,40 @@ function PluginOverview(props: DetailProps): JSX.Element {
           </Show>
         }
         sidebar={
-          catalog() || plugin().version || props.inspection?.overview || props.catalogLoading
+          catalog() ||
+          plugin().version ||
+          (props.confirmed && (props.inspection?.overview || props.catalogLoading))
             ? renderPluginMetadata(
                 catalog(),
                 plugin().version,
-                props.inspection?.overview,
-                props.catalogLoading,
+                props.confirmed ? props.inspection?.overview : undefined,
+                props.confirmed ? props.catalogLoading : false,
               )
             : undefined
         }
-        notices={<PluginNotices {...props} />}
+        notices={props.confirmed ? <PluginNotices {...props} /> : undefined}
         panel={
-          <>
+          <Show
+            when={props.confirmed}
+            fallback={<SettingsLoadingSkeleton rows={2} carapace={true} />}
+          >
+            <PluginRecommendedPrompts
+              id={plugin().id}
+              name={plugin().name}
+              prompts={
+                props.confirmed?.recommendedPrompts ??
+                props.inspection?.overview?.recommendedPrompts ??
+                catalog()?.detail.recommendedPrompts
+              }
+              iconUrl={installedIcon()}
+              registerIcon={props.registerIcon}
+              onIconError={() => props.onIconError(plugin().id)}
+              busy={Boolean(props.busy[pluginRowKey(plugin().id)]) || props.promptBusy}
+              disabled={Boolean(props.promptBlockedReason)}
+              disabledReason={props.promptBlockedReason}
+              onSelect={props.onSelectPrompt}
+            />
+            <PluginInspectionStatus {...props} />
             {renderPluginCapabilitySection(
               t("pluginsPage.auth.accounts"),
               (props.inspection?.mcpAuth ?? []).map((server) => ({
@@ -583,10 +628,10 @@ function PluginOverview(props: DetailProps): JSX.Element {
               mcpServerDetails: catalog()?.detail.mcpServerDetails,
               mcpDescription: mcpDescription(),
             })}
-          </>
+          </Show>
         }
         readme={
-          props.inspection?.overview?.readme || catalog()?.detail.readme
+          props.confirmed && (props.inspection?.overview?.readme || catalog()?.detail.readme)
             ? renderPluginReadme(props.inspection?.overview?.readme ?? catalog()?.detail.readme)
             : undefined
         }
