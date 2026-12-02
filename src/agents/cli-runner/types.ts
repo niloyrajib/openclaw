@@ -237,6 +237,10 @@ export type PreparedCliRunContext = {
   cwd?: string;
   backendResolved: ResolvedCliBackend;
   hostOwnedTools?: readonly string[];
+  mcpSkillReadContext?: Pick<
+    import("../agent-tools.before-tool-call.types.js").HookContext,
+    "skillsSnapshot" | "skillUsagePaths"
+  >;
   /** Host-minted memory audience for this turn's hooks; its leases release with run cleanup. */
   memoryAudience?: MemoryAudience;
   preparedBackend: CliPreparedBackend;
@@ -274,7 +278,7 @@ export type PreparedCliRunContext = {
   /** Host-held, policy-selected skill_library tool for the paired-node "workshop" slot. */
   nodeSkillWorkshop?: import("../tools/common.js").AnyAgentTool;
   openClawHistoryPrompt?: string;
-  /** Only the exact resumed native session may receive these newly committed conversation rows. */
+  /** Quoted updates for the prepared native resume or the stopped turns after its fork checkpoint. */
   resumeContext?: string;
   transcriptCursor?: CliSessionBinding["transcriptCursor"];
   /** The account this turn runs under and whether saved history may enter its prompt. */

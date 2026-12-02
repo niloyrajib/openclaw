@@ -28,6 +28,7 @@ import {
   AUTH_PROFILE_COOLDOWN_ERROR_CODE,
   MODEL_ROUTE_AUTH_INCOMPATIBLE_CODE,
 } from "../failover/error.js";
+import { renderAuthProfileFailoverCopy } from "../failover/user-copy.js";
 import { resolveProviderDirectAuthPlanningEvidence } from "../model-auth-env.js";
 import { resolveProviderModelAuthPolicy } from "../model-auth-policy.js";
 import {
@@ -39,7 +40,6 @@ import {
 import { resolveModelProviderAuthConfig } from "../model-auth-provider-route.js";
 import { prepareNativeCommandAuth } from "../model-native-command-auth.js";
 import { resolveDefaultModelForAgent } from "../model-selection-config.js";
-import { resolveOpenAIModelRoutes, selectOpenAIModelRouteAuth } from "../openai-model-routes.js";
 import { resolveProviderIdForAuth } from "../provider-auth-aliases.js";
 import {
   buildProviderModelAuthDirectSource,
@@ -51,8 +51,15 @@ import {
 } from "../provider-model-auth-source-plan.js";
 import {
   selectProviderModelAuthSources,
+  selectProviderModelRouteAuth,
   resolveProviderModelRouteAuthRequirement,
+  type ProviderModelRouteAuthDecision,
 } from "../provider-model-route-auth.js";
+import {
+  resolveProviderModelAuthRoutes,
+  resolveProviderModelRouteFenceError,
+  retainProviderModelRouteFenceProfiles,
+} from "../provider-model-route-fence.js";
 import { buildAgentRuntimeAuthPlan } from "./auth.js";
 import type { PrepareAgentRuntimeAuthPlanParams } from "./prepare-auth.types.js";
 import type {
@@ -61,30 +68,33 @@ import type {
   PreparedAgentRuntimeAuthAttempt,
 } from "./types.js";
 
-function createAuthProfileCooldownError(
-  params: PrepareAgentRuntimeAuthPlanParams,
-  profileId: string,
-): FailoverError {
-  const reason =
-    (params.authProfileStore &&
-      resolveProfilesUnavailableReason({
-        store: params.authProfileStore,
-        profileIds: [profileId],
-      })) ??
-    "unknown";
+/**
+ * The only way to refuse a turn because its auth profiles are in cooldown. It carries the
+ * stored cooldown reason (billing, rate limit, auth) so every surface names the real cause.
+ * A new cooldown refusal site calls this instead of throwing its own error.
+ */
+export function createAuthProfileCooldownError(params: {
+  store: AuthProfileStore | undefined;
+  provider: string;
+  modelId: string;
+  profileIds: string[];
+}): FailoverError {
+  const { store, profileIds, provider } = params;
+  const reason = (store && resolveProfilesUnavailableReason({ store, profileIds })) ?? "unknown";
+  const copy = renderAuthProfileFailoverCopy({ reason, provider, allInCooldown: true });
   return new FailoverError(
-    `Auth profile "${profileId}" is temporarily unavailable for ${params.provider}/${params.modelId}.`,
+    `Auth profile "${profileIds[0] ?? "(none)"}" is temporarily unavailable for ${provider}/${params.modelId}.${reason === "unknown" ? "" : ` ${copy}`}`,
     {
       reason,
       status: resolveFailoverStatus(reason),
       code: AUTH_PROFILE_COOLDOWN_ERROR_CODE,
       rateLimitResetAt:
-        reason === "rate_limit" && params.authProfileStore
-          ? getStoredRateLimitResetAt(params.authProfileStore, [profileId], params.modelId)
+        reason === "rate_limit" && store
+          ? getStoredRateLimitResetAt(store, profileIds, params.modelId)
           : undefined,
       provider: params.provider,
       model: params.modelId,
-      profileId,
+      profileId: profileIds[0],
     },
   );
 }
@@ -230,10 +240,12 @@ function resolvePreparedProviderEntryApiKeyProfileReference(
     );
   }
   if (isProfileInCooldown(params.store, reference.profileId, undefined, params.modelId)) {
-    throw createAuthProfileCooldownError(
-      { ...params, authProfileStore: params.store },
-      reference.profileId,
-    );
+    throw createAuthProfileCooldownError({
+      store: params.store,
+      provider: params.provider,
+      modelId: params.modelId,
+      profileIds: [reference.profileId],
+    });
   }
   return reference;
 }
@@ -520,7 +532,7 @@ export function prepareAgentRuntimeAuth(
             source: directSource(selectedConfiguredAuthMode),
           }
         : undefined;
-  const sourcePlan = buildProviderModelAuthSourcePlan({
+  let sourcePlan = buildProviderModelAuthSourcePlan({
     ...(ownership ? { ownership } : {}),
     profiles: resolvedOrderedProfileIds.map((profileId) => resolveProfile(params, profileId)),
     ...(lockedProfileId || providerPreferredProfileId
@@ -535,7 +547,7 @@ export function prepareAgentRuntimeAuth(
     sourcePlan.kind === "required"
       ? sourcePlan.source
       : sourcePlan.orderedProfiles.find((source) => source.profileId === lockedProfileId);
-  const resolution = resolveOpenAIModelRoutes({
+  const routeParams = {
     provider: params.provider,
     modelId: params.modelId,
     api: params.modelApi,
@@ -544,7 +556,7 @@ export function prepareAgentRuntimeAuth(
     config: params.config,
     agentId: params.agentId,
     primaryModel:
-      !params.routeIntent && params.config
+      normalizeProviderId(params.provider) === "openai" && !params.routeIntent && params.config
         ? resolveDefaultModelForAgent({
             cfg: params.config,
             agentId: params.agentId,
@@ -552,8 +564,9 @@ export function prepareAgentRuntimeAuth(
             allowPluginNormalization: false,
           })
         : undefined,
-    resolveProfileAuthMode: (profileId) => params.authProfileStore?.profiles[profileId]?.type,
-    resolveProfileAuthFlow: (profileId) => {
+    resolveProfileAuthMode: (profileId: string) =>
+      params.authProfileStore?.profiles[profileId]?.type,
+    resolveProfileAuthFlow: (profileId: string) => {
       const credential = params.authProfileStore?.profiles[profileId];
       return credential?.type === "oauth" ? credential.authFlow : undefined;
     },
@@ -566,6 +579,17 @@ export function prepareAgentRuntimeAuth(
     ),
     env: params.env,
     requestTransportOverrides: params.requestTransportOverrides,
+  };
+  const resolution = resolveProviderModelAuthRoutes(routeParams);
+  sourcePlan = retainProviderModelRouteFenceProfiles({
+    resolution,
+    sourcePlan,
+    configuredAuthMode: automaticRouteAuthMode,
+    provider: authProfileSelectionProvider,
+    config: params.config,
+    store,
+    authAliasLookupParams: params,
+    resolveProfile: (profileId) => resolveProfile(params, profileId),
   });
   const authPlanParams = {
     provider: params.provider,
@@ -604,10 +628,28 @@ export function prepareAgentRuntimeAuth(
     });
   };
   const rejectionError = (
-    decision: Extract<ReturnType<typeof selectOpenAIModelRouteAuth>, { kind: "rejected" }>,
+    decision: Extract<ProviderModelRouteAuthDecision, { kind: "rejected" }>,
   ) => {
     if (decision.reason === "all-cooldown" && decision.source) {
-      return createAuthProfileCooldownError(params, decision.source.profileId);
+      return createAuthProfileCooldownError({
+        store: params.authProfileStore,
+        provider: params.provider,
+        modelId: params.modelId,
+        profileIds: [decision.source.profileId],
+      });
+    }
+    const fenceError = resolveProviderModelRouteFenceError({
+      resolution,
+      sourcePlan,
+      decision,
+      store,
+      provider: params.provider,
+      modelId: params.modelId,
+      config: params.config,
+      authAliasLookupParams: params,
+    });
+    if (fenceError) {
+      return fenceError;
     }
     if (decision.userMessage) {
       // Signing in again cannot change the account's credential class; the code keeps
@@ -661,7 +703,8 @@ export function prepareAgentRuntimeAuth(
     requestTransportOverrides: route.requestTransportOverrides,
     runtimePolicy: route.runtimePolicy,
   });
-  const routeAuthDecision = selectOpenAIModelRouteAuth({
+  const routeAuthDecision = selectProviderModelRouteAuth({
+    provider: params.provider,
     resolution,
     sourcePlan,
     configuredAuthMode: automaticRouteAuthMode,

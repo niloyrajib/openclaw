@@ -58,6 +58,7 @@ export interface ShellViewHost extends ShellLazyOverlayHost, ShellNavigationElem
   terminalPanel?: HTMLElement & { readonly available?: boolean };
   readonly shellRevision: () => number;
   readonly navigationRevision: () => number;
+  readonly viewportRevision: () => number;
   readonly runtime: ApplicationRuntime | undefined;
   readonly activeSessionKey: string;
   readonly custodianMinimizeRequestId: number;
@@ -287,7 +288,6 @@ export function readShellView(host: ShellViewHost) {
     storedOutboxes: host.storedOutboxes,
     terminalAvailable,
     catalogOpenTarget: normalizeCatalogOpenTarget(uiSettings.catalogOpenTarget),
-    canPairDevice: gatewayConnected && operatorAccess.canAdmin,
     sidebarEntries: navigationSnapshot.sidebarEntries,
     get navigationVisible() {
       return !navigationSurfaceHidden();
@@ -316,7 +316,6 @@ export function readShellView(host: ShellViewHost) {
       : undefined,
     onOpenNewSession: callbacks.requestOpenNewSession,
     onUpdateSidebarEntries: callbacks.updateSidebarEntries,
-    onPairMobile: callbacks.openDevicePairSetup,
     onNavigate: host.shellNavigation.navigate,
   };
   const embedNavigation =

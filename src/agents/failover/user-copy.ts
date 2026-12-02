@@ -17,6 +17,7 @@ import {
 import { formatExecDeniedUserMessage } from "../exec-approval-result.js";
 import {
   API_KEY_EXPIRED_ERROR_CODE,
+  renderAssistantRequestFailureCopy,
   ERROR_DETAILS_HINT,
   ERROR_PREFIX_RE,
 } from "./assistant-request-failure-copy.js";
@@ -54,7 +55,7 @@ export const OAUTH_REFRESH_CONTENTION_USER_TEXT =
   "Another sign-in is still in progress. Wait a moment, then try again.";
 const SELECTED_AUTH_PROFILE_UNAVAILABLE_USER_TEXT =
   "This saved login isn't available. Choose another login under Models in the OpenClaw app or run `openclaw configure`.";
-export const renderFailoverCodeUserCopy = (code: unknown): string | undefined =>
+export const renderFailoverCodeUserCopy = (code: unknown, reason?: FailoverReason) =>
   code === "model_chat_unsupported"
     ? MODEL_CHAT_UNSUPPORTED_TEXT
     : code === MODEL_CHAT_REJECTED_CODE
@@ -62,7 +63,8 @@ export const renderFailoverCodeUserCopy = (code: unknown): string | undefined =>
       : code === "selected_auth_profile_unavailable"
         ? SELECTED_AUTH_PROFILE_UNAVAILABLE_USER_TEXT
         : code === AUTH_PROFILE_COOLDOWN_ERROR_CODE
-          ? RATE_LIMIT_ERROR_USER_MESSAGE
+          ? (reason && renderAssistantRequestFailureCopy({ reason })) ||
+            RATE_LIMIT_ERROR_USER_MESSAGE
           : code === "refresh_contention"
             ? OAUTH_REFRESH_CONTENTION_USER_TEXT
             : CLI_LIVE_SESSION_REFUSAL_TEXT.get(code);
@@ -307,6 +309,7 @@ export function renderSanitizedUserFacingText(
     return trimmed;
   }
   for (const format of [
+    renderCodexCredentialPlaceholderCopy,
     formatCommandErrorForUser,
     formatExecDeniedUserMessage,
     formatDiskSpaceErrorCopy,
@@ -616,6 +619,16 @@ const CODEX_SESSION_GENERATION_NOT_CURRENT_RE =
 const CODEX_EXECUTION_NODE_DISCONNECTED_RE =
   /^Codex execution node disconnected; start a fresh attempt\. \((?:execution node (?:failed|disconnected)|execution socket (?:closed|failed))(?:: [^\r\n]{1,240})?\)(?:\r?\n|$)/u;
 
+// Codex forwards the provider's message without its structured refusal code.
+const CODEX_CREDENTIAL_PLACEHOLDER_REFUSAL_RE =
+  /^unexpected status 403 Forbidden: A credential placeholder in the request body cannot be forwarded\. Remove the reference from conversation history or restore provider access; body credential rewriting is disabled\.(?:, (?:url|cf-ray|request id|auth error|auth error code): [^\r\n]+)?$/u;
+
+function renderCodexCredentialPlaceholderCopy(message: string): string | null {
+  return CODEX_CREDENTIAL_PLACEHOLDER_REFUSAL_RE.test(message)
+    ? "A credential placeholder blocked the request. Check what ran. If the placeholder is in history, start a new chat without that output."
+    : null;
+}
+
 export function renderCodexAppServerFailureCopy(message: string): string | null {
   const normalizedMessage = message.trim();
   if (CODEX_SESSION_GENERATION_NOT_CURRENT_RE.test(normalizedMessage)) {
@@ -630,7 +643,7 @@ export function renderCodexAppServerFailureCopy(message: string): string | null 
   if (CODEX_APP_SERVER_TURN_COMPLETION_IDLE_TIMEOUT_RE.test(normalizedMessage)) {
     return "⚠️ Codex hasn't confirmed whether the task finished. It may still be running. Check the conversation in the OpenClaw app before trying again.";
   }
-  return null;
+  return renderCodexCredentialPlaceholderCopy(normalizedMessage);
 }
 
 const CLI_BACKEND_NO_OUTPUT_STALL_RE =
