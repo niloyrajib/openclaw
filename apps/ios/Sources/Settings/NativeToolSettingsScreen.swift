@@ -62,9 +62,35 @@ struct NativeToolSettingsScreen: View {
     }
 
     var body: some View {
+        Group {
+            if self.inventory.isOffline {
+                GatewayUnavailableView(
+                    systemImage: self.kind == .skills ? "book" : "shippingbox",
+                    reload: { Task { await self.load() } })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Keeps the Settings page background the list would draw.
+                    .background(Color(uiColor: .systemGroupedBackground))
+            } else {
+                self.inventoryList
+            }
+        }
+        .navigationTitle(self.kind.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: self.connectionID) {
+            self.inventory.route = nil
+            self.inventory.skills = []
+            self.inventory.plugins = []
+            self.inventory.hasLoaded = false
+            self.inventory.canEdit = false
+            self.inventory.notice = nil
+            await self.load()
+        }
+    }
+
+    private var inventoryList: some View {
         let visibleSkills = self.inventory.skills.filter { self.matchesQuery($0.name) }
         let visiblePlugins = self.inventory.plugins.filter { self.matchesQuery($0.name) }
-        List {
+        return List {
             Section {
                 if self.inventory.isLoading, !self.inventory.hasLoaded {
                     ProgressView()
@@ -109,22 +135,11 @@ struct NativeToolSettingsScreen: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(self.kind.title)
-        .navigationBarTitleDisplayMode(.inline)
         .searchable(
             text: self.$query,
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: Text(self.kind.searchPrompt))
         .refreshable { await self.load() }
-        .task(id: self.connectionID) {
-            self.inventory.route = nil
-            self.inventory.skills = []
-            self.inventory.plugins = []
-            self.inventory.hasLoaded = false
-            self.inventory.canEdit = false
-            self.inventory.notice = nil
-            await self.load()
-        }
     }
 
     private var emptyLabel: LocalizedStringKey {
@@ -176,6 +191,7 @@ struct NativeToolSettingsScreen: View {
         self.inventory.loadID = loadID
         self.inventory.isLoading = true
         self.inventory.failure = nil
+        self.inventory.isOffline = false
         defer {
             if self.inventory.loadID == loadID {
                 self.inventory.isLoading = false
@@ -185,7 +201,8 @@ struct NativeToolSettingsScreen: View {
         guard let currentRoute = await gateway.currentRoute() else {
             guard self.inventory.loadID == loadID, !Task.isCancelled else { return }
             self.inventory.canEdit = false
-            self.inventory.failure = String(localized: "Connect to OpenClaw to load these settings.")
+            // Not connected: the page shows the connection state instead of an empty list with an error.
+            self.inventory.isOffline = true
             return
         }
         do {
@@ -340,6 +357,7 @@ private final class NativeToolSettingsInventory {
     var pendingID: String?
     var failure: String?
     var notice: String?
+    var isOffline = false
 }
 
 private struct NativeToolSettingsFeedback: View {
