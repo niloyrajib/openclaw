@@ -9,7 +9,9 @@ import {
   dispatchReceiptRecovery,
   discoverReceiptRecoveryRequest,
   parseReceiptRecoveryArgs,
+  parseReceiptWaiverArgs,
   reconcileReceiptRecovery,
+  waiveReceiptRecovery,
 } from "../../scripts/lib/full-release-recovery-dispatch.mjs";
 import { makeStoredZip } from "./actions-artifact-zip.test-support.js";
 import { candidatePublicationFixture } from "./candidate-publication.test-support.js";
@@ -323,6 +325,127 @@ describe("retained receipt recovery operator", () => {
       dispatchReceiptRecovery({ ...f.options, preparePolicyAdmission: true, policySha }, client),
     ).rejects.toThrow("new job");
   });
+
+  it.each([false, true])(
+    "preflights and safely reconciles a waiver (blocking job remains: %s)",
+    async (blocked) => {
+      const f = fixture();
+      const original = candidatePublicationFixture({ candidateSha: Q, runId: "10" });
+      const policySha = "e".repeat(40);
+      const nextP = "d".repeat(40);
+      const ledger = "scripts/lib/release-validation-waivers.json";
+      const oldSource = f.client.getWorkflowSource.getMockImplementation()!;
+      const admissionWorkflow = ".github/workflows/openclaw-release-prepare.yml";
+      const normalCi = { key: "normalCi", parentJobName: "normalCi", requiredJobs: ["Check"] };
+      const originalAdmission = {
+        ...original.admission.receipt,
+        coverage: { ...original.admission.receipt.coverage, children: [normalCi] },
+      };
+      const grant = {
+        targetVersion: originalAdmission.baselinePolicy.candidateVersion,
+        targetSha: Q,
+        childRole: "normalCi",
+        jobName: "Check",
+        step: blocked ? "Wrong step" : "Run check",
+        reason: "Synthetic approval",
+      };
+      f.runs.get(10)!.conclusion = "failure";
+      f.runs.get(30)!.conclusion = "failure";
+      let frozenRequest: Record<string, unknown> | undefined;
+      const postPolicyAdmission = vi.fn(async (wire: string) => {
+        const dispatched = JSON.parse(wire);
+        expect(dispatched.inputs.operation).toBe("admit-qualification");
+        frozenRequest = JSON.parse(dispatched.inputs.qualification_request);
+        expect(JSON.parse(readFileSync(f.path, "utf8")).qualificationRequest).toEqual(
+          frozenRequest,
+        );
+        f.runs.set(88, {
+          ...f.runs.get(10),
+          id: 88,
+          head_sha: P,
+          head_branch: "main",
+          path: admissionWorkflow,
+          display_title: "Qualification Admission " + String(frozenRequest?.requestId),
+          conclusion: "success",
+        });
+        throw new Error("connection lost after admission acceptance");
+      });
+      let observed = 0;
+      const client = {
+        ...f.client,
+        getRunAttemptJobs: async (id: string) =>
+          id === "30"
+            ? [
+                {
+                  name: "Check",
+                  status: "completed",
+                  conclusion: "cancelled",
+                  steps: [{ name: "Run check", conclusion: "cancelled" }],
+                },
+              ]
+            : f.jobs,
+        verifyQualificationAdmission: async ({ qualificationSha }: { qualificationSha: string }) =>
+          qualificationSha === policySha
+            ? { ...originalAdmission, request: frozenRequest }
+            : originalAdmission,
+        resolveQualificationAdmissionDescriptor: (descriptor: Record<string, unknown>) =>
+          descriptor,
+        revalidateQualificationAdmissionAuthority: async () => {},
+        getCommit: async () => ({
+          sha: policySha,
+          parents: [{ sha: Q }],
+          commit: { verification: { verified: true } },
+          files: [{ filename: ledger, status: "modified" }],
+        }),
+        getSourceFile: (_sha: string, path: string) => readFileSync(path, "utf8"),
+        getWorkflowSource: (sha: string, path?: string) =>
+          path === ledger
+            ? JSON.stringify({
+                schema: "openclaw.release-validation-waivers/v1",
+                waivers: sha === policySha ? [grant] : [],
+              })
+            : oldSource(sha === nextP ? P : sha, path),
+        getRef: async () => ({ object: { type: "commit", sha: ++observed <= 3 ? P : nextP } }),
+        postPolicyAdmission,
+        listPolicyAdmissionRuns: async () => [...f.runs.values()].filter((run) => run.id === 88),
+      };
+      f.client.postRecovery.mockRejectedValue(
+        new Error("connection lost after recovery acceptance"),
+      );
+      const options = parseReceiptWaiverArgs([
+        "--run",
+        "10",
+        "--policy-sha",
+        policySha,
+        "--request-file",
+        f.path,
+      ]);
+      if (blocked) {
+        await expect(waiveReceiptRecovery(options, client)).rejects.toThrow(
+          /normalCi: Check \(step: Run check\)[\s\S]*step selector/u,
+        );
+        expect(postPolicyAdmission).not.toHaveBeenCalled();
+        expect(f.client.postRecovery).not.toHaveBeenCalled();
+        return;
+      }
+      await expect(waiveReceiptRecovery(options, client)).resolves.toMatchObject({
+        action: "recovery-unconfirmed",
+        phase: "attempted",
+        workflowSha: nextP,
+        policyAdmissionRun: "88",
+      });
+      const stale = JSON.parse(readFileSync(f.path + ".recovery-1.json", "utf8"));
+      const sent = JSON.parse(readFileSync(f.path + ".recovery-2.json", "utf8"));
+      expect(stale.phase).toBe("not-sent");
+      expect(stale.request.workflowSha).toBe(P);
+      expect(sent.request.requestId).not.toBe(stale.request.requestId);
+      expect(sent.request.children).toEqual(stale.request.children);
+      expect(sent.request.publicationArtifacts).toEqual(stale.request.publicationArtifacts);
+      await waiveReceiptRecovery(options, client);
+      expect(postPolicyAdmission).toHaveBeenCalledTimes(1);
+      expect(f.client.postRecovery).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does not read the witness or receipt for an undispatched waived role", async () => {
     const f = fixture();

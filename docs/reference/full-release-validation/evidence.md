@@ -141,7 +141,8 @@ The pinned release-tooling **Q** owns grant data in
 `scripts/lib/release-validation-waivers.mjs`: it authenticates Q’s data and applies
 it to raw evidence, rather than using grants from P or the candidate **C**.
 Each operator-approved entry names the exact `targetVersion` and `childRole`,
-with a short `reason`. Add `targetSha` only to restrict a grant to one candidate.
+with a short `reason`. A new grant for receipt recovery must include the exact
+`targetSha`; other grants may be version-scoped.
 
 For an authorized grant, commit only the ledger change directly to the selected
 release-tooling Q branch, then pin its new full SHA in a fresh qualification
@@ -241,6 +242,29 @@ waivers for the original candidate. It must be a signed direct child of the
 original Q that modifies only the waiver ledger, preserves existing entries, and
 appends grants bound to the original candidate, version, and admitted child roles.
 It cannot change unwaived coverage. A whole-child grant does not require a receipt.
+
+To skip the failed work without rerunning validation or rebuilding artifacts, use
+an up-to-date checkout of trusted main and keep the request files private:
+
+```bash
+pnpm frv waive --run <original> --policy-sha <policy-Q> --request-file <private-request-path>
+```
+
+Before dispatching anything, the command reads the original child attempts and
+checks the proposed ledger locally with P’s evaluator. It reports outstanding
+blocking jobs and unused new grants. For a step-scoped grant, set `step` to the
+exact first incomplete step P reports; legacy `cancelledStep` and aggregate
+selectors cannot match. A whole-child grant does not require child evidence.
+
+The command admits the policy at current main, waits for its authenticated
+receipt, then dispatches receipt recovery. If main moves before a recovery POST,
+it tries again with a new sibling request file and the same admitted policy.
+If the outcome of either POST is uncertain, repeat the exact command with the
+same request path to reconcile; do not pick a fresh path. A matching run at an
+unexpected SHA is refused, not retried. Only an authenticated recovery counts
+as complete; follow the printed reconciliation command if it is still pending.
+
+For a step-by-step alternative:
 
 1. Generate the exact admission request without dispatching anything:
 

@@ -33,6 +33,7 @@ export interface PublicationDispatchEnvelope extends PublicationIntent {
     qualification_baselines_json?: string;
     publication_artifact_source_json?: string;
     preflight_first?: string;
+    require_normal_ci_reuse?: string;
   };
 }
 export interface PublicationSourceRequest extends PublicationIntent {

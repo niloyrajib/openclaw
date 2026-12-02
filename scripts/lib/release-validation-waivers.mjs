@@ -161,7 +161,7 @@ export function validateAuthoredReleaseWaivers(previous, proposed) {
     const index = historical.findIndex((entry) => isDeepStrictEqual(entry, waiver));
     if (index === -1) {
       throw new Error(
-        `Release waiver for ${waiver.childRole} / ${waiver.jobName} uses historical selectors that cannot match. Check the approved scope and use a supported job or step selector.`,
+        `Release waiver for ${waiver.childRole} / ${waiver.jobName} uses historical selectors that cannot match. Check the approved scope and use the exact job name or P's step selector (the first incomplete step).`,
       );
     }
     historical.splice(index, 1);

@@ -58,6 +58,8 @@ import { INITIAL_NPM_PREPARATION_JOB } from "./lib/full-release-publication-inpu
 import {
   dispatchReceiptRecovery,
   parseReceiptRecoveryArgs,
+  parseReceiptWaiverArgs,
+  waiveReceiptRecovery,
 } from "./lib/full-release-recovery-dispatch.mjs";
 import { execPlainGh, plainGhAuthenticatedEnv, resolvePlainGhBin } from "./lib/plain-gh.mjs";
 import {
@@ -97,7 +99,7 @@ const DEFAULT_CHILD_MAX_ATTEMPTS = 2;
 const PLAN_ARTIFACT_PROPAGATION_MS = 2 * 60_000;
 const PLAN_FILENAME = "full-release-execution-plan.json";
 const USAGE =
-  "usage: pnpm frv <status|watch|cancel|continue|rerun|verify|recover> --run <id> [--failed [--wait-for-seal] | --job <child>:<name> [--no-follow] | --child <key|run-id> [--max-attempts <n>]] | pnpm frv logs --job <job-id> [--grep <text>] | pnpm frv prioritize --restore <record> | pnpm frv recover --run <original> --workflow-sha <P> [--request-file <path> [--policy-sha <Q> --policy-admission-run <id>] | --prepare-policy-admission --policy-sha <Q>] | pnpm frv recover --reconcile-request <path>";
+  "usage: pnpm frv <status|watch|cancel|continue|rerun|verify|recover> --run <id> [--failed [--wait-for-seal] | --job <child>:<name> [--no-follow] | --child <key|run-id> [--max-attempts <n>]] | pnpm frv logs --job <job-id> [--grep <text>] | pnpm frv prioritize --restore <record> | pnpm frv recover --run <original> --workflow-sha <P> [--request-file <path> [--policy-sha <Q> --policy-admission-run <id>] | --prepare-policy-admission --policy-sha <Q>] | pnpm frv recover --reconcile-request <path> | pnpm frv waive --run <original> --policy-sha <Q> --request-file <path>";
 const PACIFIC_TIME_FORMAT = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/Los_Angeles",
   year: "numeric",
@@ -157,6 +159,9 @@ function parseArgs(argv) {
   const command = argv[0];
   if (command === "recover") {
     return parseReceiptRecoveryArgs(argv.slice(1));
+  }
+  if (command === "waive") {
+    return parseReceiptWaiverArgs(argv.slice(1));
   }
   const options = {
     command,
@@ -4114,43 +4119,51 @@ async function main() {
     console.log(USAGE);
     return;
   }
-  if (options.command === "recover") {
+  if (options.command === "recover" || options.command === "waive") {
     const client = createReleaseEvidenceClient(options.repository);
-    const result = await dispatchReceiptRecovery(options, {
+    const recoveryWorkflow = "full-release-receipt-recovery.yml";
+    const admissionWorkflow = "openclaw-release-prepare.yml";
+    async function listRuns(workflow) {
+      const inventory = await ghJson(
+        options.repository,
+        "actions/workflows/" + workflow + "/runs?event=workflow_dispatch&branch=main&per_page=100",
+      );
+      if (!Array.isArray(inventory.workflow_runs)) {
+        throw new Error("Invalid workflow dispatch run inventory");
+      }
+      return inventory.workflow_runs;
+    }
+    async function post(workflow, wire) {
+      const directory = mkdtempSync(join(dirname(options.requestFile), ".frv-recovery-"));
+      const path = join(directory, "dispatch.json");
+      try {
+        writeFileSync(path, wire, { flag: "wx", mode: 0o600 });
+        await execGh([
+          "api",
+          "--method",
+          "POST",
+          "repos/" + options.repository + "/actions/workflows/" + workflow + "/dispatches",
+          "--input",
+          path,
+        ]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+    const dispatch = options.command === "waive" ? waiveReceiptRecovery : dispatchReceiptRecovery;
+    const result = await dispatch(options, {
       ...client,
-      async listRecoveryRuns() {
-        const inventory = await ghJson(
-          options.repository,
-          "actions/workflows/full-release-receipt-recovery.yml/runs?event=workflow_dispatch&branch=main&per_page=100",
-        );
-        if (!Array.isArray(inventory.workflow_runs)) {
-          throw new Error("Invalid recovery run inventory");
-        }
-        return inventory.workflow_runs;
-      },
-      async postRecovery(wire) {
-        const directory = mkdtempSync(join(dirname(options.requestFile), ".frv-recovery-"));
-        const path = join(directory, "dispatch.json");
-        try {
-          writeFileSync(path, wire, { flag: "wx", mode: 0o600 });
-          await execGh([
-            "api",
-            "--method",
-            "POST",
-            "repos/" +
-              options.repository +
-              "/actions/workflows/full-release-receipt-recovery.yml/dispatches",
-            "--input",
-            path,
-          ]);
-        } finally {
-          rmSync(directory, { recursive: true, force: true });
-        }
-      },
+      listRecoveryRuns: () => listRuns(recoveryWorkflow),
+      postRecovery: (wire) => post(recoveryWorkflow, wire),
+      listPolicyAdmissionRuns: () => listRuns(admissionWorkflow),
+      postPolicyAdmission: (wire) => post(admissionWorkflow, wire),
     });
     print(result, options.json || options.preparePolicyAdmission);
     if (!options.json && !options.preparePolicyAdmission) {
       const runSummary = `recovery run: ${result.runId ?? "unconfirmed"}; status: ${result.status ?? "unknown"}; conclusion: ${result.conclusion ?? "unknown"}`;
+      if (result.policyAdmissionRun) {
+        console.log(`policy admission run: ${result.policyAdmissionRun}`);
+      }
       console.log(result.guidance ?? runSummary);
       if (!result.complete) {
         console.log("next: " + result.nextCommand);

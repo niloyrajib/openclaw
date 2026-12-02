@@ -7,11 +7,13 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { parse as parseYaml } from "yaml";
 import {
@@ -23,23 +25,40 @@ import {
   verifyWaiverPolicyCommit,
 } from "../full-release-receipt-recovery.mjs";
 import {
+  composeReleaseAttemptJobs,
   releaseChildSpec,
+  terminalPolicyPass,
   validateReleaseChildDispatchBinding,
 } from "../full-release-validation-policy.mjs";
 import { restoreOriginalPublicationAdmission } from "../release-ci-summary.mjs";
+import { validateQualificationAdmissionRequest } from "../release-qualification-admission.mjs";
 import { readBoundedRegularFile } from "./actions-artifact-archive.mjs";
 import { assertRequestPath } from "./full-release-dispatch-request.mts";
+import { FULL_RELEASE_CHILD_EVIDENCE_JOB } from "./full-release-evidence.mjs";
 import {
   artifactJson,
   discoverPublicationArtifacts,
   one,
   witnessedRun,
 } from "./full-release-publication-artifacts.mjs";
-import { isWaived, readReleaseValidationWaiversAsync } from "./release-validation-waivers.mjs";
+import {
+  evaluateReleaseChildPolicy,
+  firstIncompleteReleaseStep,
+  isWaived,
+  readReleaseValidationWaiversAsync,
+} from "./release-validation-waivers.mjs";
 
 const REPOSITORY = "openclaw/openclaw";
 const WORKFLOW = ".github/workflows/full-release-receipt-recovery.yml";
 const KIND = "openclaw.full-release-recovery-dispatch/v1";
+const ADMISSION_WORKFLOW = ".github/workflows/openclaw-release-prepare.yml";
+const WAIVER_KIND = "openclaw.full-release-waiver-admission/v1";
+const MAX_MAIN_ATTEMPTS = 4;
+const SHA = /^[a-f0-9]{40}$/u;
+const RUN_ID = /^[1-9][0-9]*$/u;
+const MAIN = "refs/heads/main";
+
+class RecoveryMainMovedError extends Error {}
 const MAX_BYTES = 256 * 1024;
 function requireValue(value, message) {
   if (!value) {
@@ -101,6 +120,31 @@ export function parseReceiptRecoveryArgs(args) {
       "policy recovery requires --policy-sha Q and --policy-admission-run ID (or --prepare-policy-admission)",
     );
   }
+  return options;
+}
+
+export function parseReceiptWaiverArgs(args) {
+  const options = { command: "waive", repository: REPOSITORY, json: false };
+  const names = { "--run": "runId", "--policy-sha": "policySha", "--request-file": "requestFile" };
+  const seen = new Set();
+  for (let index = 0; index < args.length; index += 1) {
+    const flag = args[index];
+    requireValue(!seen.has(flag), "duplicate waiver option: " + flag);
+    seen.add(flag);
+    if (flag === "--json") {
+      options.json = true;
+    } else {
+      requireValue(
+        Object.hasOwn(names, flag) && args[index + 1] && !args[index + 1].startsWith("--"),
+        "invalid waiver option: " + flag,
+      );
+      options[names[flag]] = args[++index];
+    }
+  }
+  requireValue(
+    RUN_ID.test(options.runId ?? "") && SHA.test(options.policySha ?? "") && options.requestFile,
+    "waive requires --run ORIGINAL --policy-sha POLICY_Q --request-file PATH",
+  );
   return options;
 }
 
@@ -370,7 +414,7 @@ export async function discoverReceiptRecoveryRequest(
 function validateRecord(record) {
   requireValue(
     record?.kind === KIND &&
-      ["prepared", "attempted"].includes(record.phase) &&
+      ["prepared", "attempted", "not-sent"].includes(record.phase) &&
       Object.keys(record).toSorted().join(",") === "kind,phase,request",
     "invalid retained recovery record",
   );
@@ -392,7 +436,9 @@ function readRecord(path) {
   return record;
 }
 function retain(path, record, previous) {
-  validateRecord(record);
+  if (record.kind === KIND) {
+    validateRecord(record);
+  }
   const bytes = JSON.stringify(record) + "\n";
   requireValue(Buffer.byteLength(bytes) <= MAX_BYTES, "retained request exceeds limit");
   assertRequestPath(path);
@@ -522,7 +568,7 @@ export async function reconcileReceiptRecovery(path, client) {
   }
   // The original command can advance after our phase read. A matching run always
   // goes through the same authentication, even if this observer read "prepared".
-  const prepared = phase === "prepared" && !run;
+  const prepared = phase !== "attempted" && !run;
   const pendingAction = prepared ? "recovery-prepared" : "recovery-unconfirmed";
   return {
     requestAuthenticated,
@@ -547,17 +593,328 @@ export async function reconcileReceiptRecovery(path, client) {
   };
 }
 
-export async function dispatchReceiptRecovery(options, client) {
+async function mainSha(client) {
+  const { object } = await client.getRef(MAIN);
+  requireValue(object?.type === "commit" && SHA.test(object.sha), "trusted main ref is unreadable");
+  return object.sha;
+}
+
+function requireLocalEvaluator(workflowSha, client) {
+  // Evaluate locally, never execute source fetched from Q (or a moving ref).
+  for (const path of [
+    "full-release-validation-policy.mjs",
+    "lib/release-validation-waivers.mjs",
+    "lib/canonical-json.mjs",
+    "npm-prepared-bundle.mjs",
+  ]) {
+    requireValue(
+      client.getSourceFile(workflowSha, "scripts/" + path) ===
+        readFileSync(new URL("../" + path, import.meta.url), "utf8"),
+      "the local evaluator differs from main at " +
+        workflowSha +
+        " (" +
+        path +
+        "); update your checkout before waiving",
+    );
+  }
+}
+
+function checkOriginalChildWaivers(children, scope, previous, proposed) {
+  const results = [];
+  for (const { child, requiredJobs } of children) {
+    const input = { child, requiredJobs, ...scope, waiverPolicy: proposed };
+    const next = evaluateReleaseChildPolicy(input);
+    const before = evaluateReleaseChildPolicy({ ...input, waiverPolicy: previous });
+    if (!terminalPolicyPass(child, scope.targetVersion, scope.targetSha, proposed, requiredJobs)) {
+      const blocking = [
+        ...next.blockingJobs.map((job) => {
+          const step = job.firstIncompleteStep ?? firstIncompleteReleaseStep(job.steps);
+          return step ? job.name + " (step: " + step + ")" : job.name;
+        }),
+        ...next.missingRequiredJobs.map((job) => job + " (required; missing or skipped)"),
+      ];
+      results.push(
+        child.key + ": " + (blocking.join(", ") || "child terminal/advisory policy did not pass"),
+      );
+    }
+    for (const grant of proposed
+      .slice(previous.length)
+      .filter((row) => row.childRole === child.key)) {
+      const { aggregates: _aggregates, ...recorded } = grant;
+      if (
+        !next.waivers.some((used) => isDeepStrictEqual(used, recorded)) ||
+        (grant.jobName === undefined
+          ? before.workflowWaived
+          : before.waivedJobNames.has(grant.jobName))
+      ) {
+        results.push(
+          child.key +
+            " / " +
+            (grant.jobName ?? "whole child") +
+            ": new grant is unused for the original work; use the exact job name and, for a step-scoped grant, P's step selector with the first incomplete step",
+        );
+      }
+    }
+  }
+  requireValue(!results.length, "offline waiver preflight failed:\n" + results.join("\n"));
+}
+
+async function collectWaiverPreflight(options, client) {
+  const { parent, jobs, inventory, source, admission } = await discoverOriginalQualification(
+    options.runId,
+    client,
+  );
+  const current = await client.getRun(options.runId);
+  requireValue(
+    parent.status === "completed" &&
+      String(current.id) === options.runId &&
+      current.status === "completed" &&
+      (options.preparePolicyAdmission ? ["success", "failure"] : ["failure"]).includes(
+        current.conclusion,
+      ) &&
+      current.head_sha === parent.head_sha &&
+      ["success", "failure"].includes(parent.conclusion),
+    "original qualification is not a terminal attempt eligible for policy recovery",
+  );
+  const proposed = await verifyWaiverPolicyCommit(client, admission, options.policySha, {
+    preparing: true,
+  });
+  const previous = await readReleaseValidationWaiversAsync((path) =>
+    client.getWorkflowSource(parent.head_sha, path),
+  );
+  const scope = {
+    targetSha: source.candidateSha,
+    targetVersion: admission.baselinePolicy.candidateVersion,
+  };
+  let plan;
+  if (inventory.some((entry) => entry.name === "full-release-execution-plan-" + options.runId)) {
+    ({ plan } = await restoreOriginalPublicationAdmission({ request: source, client }));
+  }
+  const children = [];
+  for (const { key, parentJobName, requiredJobs } of admission.coverage.children) {
+    let child = { key, status: "completed", conclusion: "skipped", jobs: [] };
+    if (!isWaived({ ...scope, childRole: key }, proposed)) {
+      const selected = plan?.children.find((entry) => entry.key === key && entry.selected);
+      const run = selected?.runId
+        ? await client.getRun(selected.runId)
+        : (await witnessedRun(client, jobs, parentJobName, releaseChildSpec(key).workflow, true))
+            .run;
+      requireValue(
+        run.status === "completed" &&
+          Number.isSafeInteger(run.run_attempt) &&
+          run.run_attempt >= 1 &&
+          run.run_attempt <= 32,
+        key + " is not a bounded terminal child",
+      );
+      const attempts = [];
+      for (let attempt = 1; attempt <= run.run_attempt; attempt += 1) {
+        attempts.push({
+          runAttempt: attempt,
+          jobs: await client.getRunAttemptJobs(String(run.id), attempt, { requireComplete: true }),
+        });
+      }
+      const composite = composeReleaseAttemptJobs(attempts, {
+        effectiveRunAttempt: run.run_attempt,
+        effectiveRunStatus: run.status,
+        plannedRunAttempt: 1,
+      });
+      child = {
+        key,
+        status: run.status,
+        conclusion: run.conclusion,
+        jobs: composite.jobs.filter((job) => job.name !== FULL_RELEASE_CHILD_EVIDENCE_JOB),
+      };
+    }
+    children.push({ child, requiredJobs });
+  }
+  return { admission, children, scope, previous, proposed };
+}
+
+async function prepareWaiver(options, client) {
+  const { admission, children, scope, previous, proposed } = await collectWaiverPreflight(
+    options,
+    client,
+  );
+  // Pin P after evidence discovery: reading long child histories can take minutes.
+  for (let attempt = 0; attempt < MAX_MAIN_ATTEMPTS; attempt += 1) {
+    const workflowSha = await mainSha(client);
+    requireLocalEvaluator(workflowSha, client);
+    checkOriginalChildWaivers(children, scope, previous, proposed);
+    const workflow = parseYaml(client.getSourceFile(workflowSha, ADMISSION_WORKFLOW));
+    requireValue(
+      workflow.env?.RELEASE_QUALIFICATION_ADMISSION_CONTRACT === "1" &&
+        workflow["run-name"]?.includes("fromJSON(inputs.qualification_request).requestId") &&
+        workflow.on?.workflow_dispatch?.inputs?.operation?.options?.includes("admit-qualification"),
+      "P lacks qualification admission dispatch identity",
+    );
+    const qualificationRequest = receiptRecoveryPolicyRequest(
+      admission,
+      options.policySha,
+      randomUUID(),
+    );
+    const inputs = {
+      operation: "admit-qualification",
+      qualification_request: JSON.stringify(qualificationRequest),
+    };
+    requireValue(
+      Buffer.byteLength(JSON.stringify(inputs)) <= 65_535,
+      "admission exceeds GitHub workflow input limit",
+    );
+    if ((await mainSha(client)) !== workflowSha) {
+      continue; // No durable send reservation and no POST yet.
+    }
+    const record = {
+      kind: WAIVER_KIND,
+      originalRun: options.runId,
+      workflowSha,
+      qualificationRequest,
+    };
+    // Creation is exclusive, even if two invocations both prepared the same waiver.
+    // From here a crash or transport error is uncertain; re-entry only observes.
+    retain(options.requestFile, record);
+    try {
+      await client.postPolicyAdmission(JSON.stringify({ ref: "main", inputs }));
+    } catch {
+      /* observation owns uncertain transport outcomes */
+    }
+    return record;
+  }
+  throw new Error("Receipt recovery: main kept moving before admission; no admission was sent");
+}
+
+async function observeWaiverAdmission(record, client, pause) {
+  const deadline = Date.now() + 15 * 60_000;
+  do {
+    const runs = await client.listPolicyAdmissionRuns();
+    requireValue(
+      Array.isArray(runs) && runs.length <= 100,
+      "admission run inventory exceeds limit",
+    );
+    const matches = runs.filter(
+      (run) =>
+        run.display_title === "Qualification Admission " + record.qualificationRequest.requestId,
+    );
+    requireValue(matches.length <= 1, "ambiguous policy admission runs; never redispatch");
+    if (matches.length) {
+      const run = matches[0];
+      requireValue(
+        run.head_sha === record.workflowSha &&
+          run.head_branch === "main" &&
+          run.event === "workflow_dispatch" &&
+          String(run.path).split("@")[0] === ADMISSION_WORKFLOW &&
+          run.run_attempt === 1 &&
+          run.repository?.full_name === REPOSITORY &&
+          run.head_repository?.full_name === REPOSITORY &&
+          Number.isSafeInteger(run.id) &&
+          run.id > 0,
+        "observed policy admission identity differs; never redispatch",
+      );
+      if (run.status === "completed") {
+        requireValue(
+          run.conclusion === "success",
+          "policy admission failed (run " + run.id + "); keep the retained request",
+        );
+        const descriptor = client.resolveQualificationAdmissionDescriptor({
+          repository: REPOSITORY,
+          runId: run.id,
+          runAttempt: 1,
+          workflowRef: "main",
+          workflowSha: record.workflowSha,
+        });
+        const request = record.qualificationRequest;
+        const authenticated = await client.verifyQualificationAdmission({
+          descriptor,
+          repository: REPOSITORY,
+          candidateSha: request.candidateSha,
+          qualificationSha: request.qualificationSha,
+          workflowRef: request.transportRef,
+        });
+        requireValue(
+          isDeepStrictEqual(authenticated.request, request),
+          "policy admission did not authenticate the retained request",
+        );
+        return String(run.id);
+      }
+    }
+    await pause(15_000);
+  } while (Date.now() < deadline);
+  throw new Error(
+    "Receipt recovery: policy admission unconfirmed; rerun waive with the same request file to reconcile, never repeat the POST",
+  );
+}
+
+export async function waiveReceiptRecovery(options, client, pause = sleep) {
+  const path = options.requestFile;
+  assertRequestPath(path);
+  const bytes = existsSync(path)
+    ? readBoundedRegularFile(path, { maxBytes: MAX_BYTES, label: "Waiver admission request" })
+    : undefined;
+  const record = bytes ? JSON.parse(bytes.toString("utf8")) : await prepareWaiver(options, client);
+  requireValue(
+    (!bytes || bytes.equals(Buffer.from(JSON.stringify(record) + "\n"))) &&
+      record?.kind === WAIVER_KIND &&
+      record.originalRun === options.runId &&
+      SHA.test(record.workflowSha) &&
+      record.qualificationRequest?.qualificationSha === options.policySha,
+    "retained waiver admission differs from the requested original run or policy SHA",
+  );
+  validateQualificationAdmissionRequest(record.qualificationRequest);
+  const policyAdmissionRun = await observeWaiverAdmission(record, client, pause);
+  let discovered;
+  for (let attempt = 1; attempt <= MAX_MAIN_ATTEMPTS; attempt += 1) {
+    const requestFile = path + ".recovery-" + attempt + ".json";
+    assertRequestPath(requestFile);
+    const recovery = existsSync(requestFile) ? readRecord(requestFile) : undefined;
+    if (recovery?.phase === "not-sent") {
+      continue;
+    }
+    if (!recovery && !discovered) {
+      // Discover and authenticate once, then choose P as late as possible. No
+      // child locators, artifacts or admissions change when only P advances.
+      discovered = await discoverReceiptRecoveryRequest(options.runId, record.workflowSha, client, {
+        policySha: options.policySha,
+        policyAdmissionRun,
+      });
+    }
+    const workflowSha = recovery?.request.workflowSha ?? (await mainSha(client));
+    if (!recovery) {
+      requireLocalEvaluator(workflowSha, client);
+    }
+    try {
+      const result = await dispatchRecovery(
+        { ...options, requestFile, workflowSha, policyAdmissionRun },
+        client,
+        discovered,
+      );
+      return { ...result, policyAdmissionRun };
+    } catch (error) {
+      if (!(error instanceof RecoveryMainMovedError)) {
+        throw error;
+      }
+    }
+  }
+  throw new Error(
+    "Receipt recovery: main kept moving; no recovery request was sent. Reuse admission " +
+      policyAdmissionRun +
+      " with frv recover at current main and a fresh recovery request file",
+  );
+}
+
+export function dispatchReceiptRecovery(options, client) {
+  return dispatchRecovery(options, client, undefined);
+}
+
+async function dispatchRecovery(options, client, discovered) {
   if (options.reconcileRequest) {
     return reconcileReceiptRecovery(options.reconcileRequest, client);
   }
   if (options.preparePolicyAdmission) {
-    const { parent, admission } = await discoverOriginalQualification(options.runId, client);
-    requireValue(
-      parent.status === "completed" && ["success", "failure"].includes(parent.conclusion),
-      "original parent is not terminal",
+    const { admission, children, scope, previous, proposed } = await collectWaiverPreflight(
+      options,
+      client,
     );
-    await verifyWaiverPolicyCommit(client, admission, options.policySha, { preparing: true });
+    requireLocalEvaluator(options.workflowSha, client);
+    checkOriginalChildWaivers(children, scope, previous, proposed);
     return {
       qualificationRequest: receiptRecoveryPolicyRequest(
         admission,
@@ -579,12 +936,13 @@ export async function dispatchReceiptRecovery(options, client) {
     );
     return reconcileReceiptRecovery(options.requestFile, client);
   }
-  const request = await discoverReceiptRecoveryRequest(
-    options.runId,
-    options.workflowSha,
-    client,
-    options,
-  );
+  const request = discovered
+    ? validateReceiptRecoveryRequest({
+        ...discovered,
+        workflowSha: options.workflowSha,
+        requestId: randomUUID(),
+      })
+    : await discoverReceiptRecoveryRequest(options.runId, options.workflowSha, client, options);
   const wire = JSON.stringify({ ref: "main", inputs: { request: JSON.stringify(request) } });
   requireValue(
     Buffer.byteLength(JSON.stringify({ request: JSON.stringify(request) })) <= 65_535,
@@ -601,20 +959,25 @@ export async function dispatchReceiptRecovery(options, client) {
   );
   // Authenticate live admission here; the workflow owns full receipt verification.
   // Repeating that multi-minute scan locally makes the selected main SHA go stale.
-  const parent = await client.getRunAttempt(request.originalParent.runId, 1);
-  const originalAdmission = await client.verifyQualificationAdmission({
-    descriptor: request.qualificationAdmission,
-    repository: request.repository,
-    candidateSha: request.candidateBinding.request.targetSha,
-    qualificationSha: request.candidateBinding.request.toolingSha,
-    workflowRef: parent.head_branch,
-  });
-  await verifyReceiptRecoveryPolicy(request, originalAdmission, client);
-  const ref = await client.getRef("refs/heads/main");
-  requireValue(
-    ref.object?.type === "commit" && ref.object.sha === request.workflowSha,
-    "main moved from exact P; retained request was not sent",
-  );
+  if (!discovered) {
+    const parent = await client.getRunAttempt(request.originalParent.runId, 1);
+    const originalAdmission = await client.verifyQualificationAdmission({
+      descriptor: request.qualificationAdmission,
+      repository: request.repository,
+      candidateSha: request.candidateBinding.request.targetSha,
+      qualificationSha: request.candidateBinding.request.toolingSha,
+      workflowRef: parent.head_branch,
+    });
+    await verifyReceiptRecoveryPolicy(request, originalAdmission, client);
+  }
+  if ((await mainSha(client)) !== request.workflowSha) {
+    if (discovered) {
+      retain(options.requestFile, { ...prepared, phase: "not-sent" }, prepared);
+    }
+    throw new RecoveryMainMovedError(
+      "Receipt recovery: main moved from exact P; retained request was not sent",
+    );
+  }
   // A crash after this durable transition is uncertain, including before send.
   // An empty run inventory never proves non-execution.
   retain(options.requestFile, { ...prepared, phase: "attempted" }, prepared);
