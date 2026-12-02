@@ -5,6 +5,27 @@ import Testing
 
 @MainActor
 struct ClientCredentialStartupTests {
+    @Test func `settled CLI schema refusal carries its recovery suggestion`() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let refusal = "Refusing a forward database schema migration: this CLI is 2026.10.5 but the Gateway " +
+            "service runs 2026.10.4 from /opt/openclaw; run openclaw update (or the CLI from /opt/openclaw)."
+        var environment = fixture.environment
+        environment["TEST_EXIT_CODE"] = "1"
+        environment["TEST_STDERR"] = "[openclaw] Reason: \(refusal)\nother diagnostic"
+        do {
+            try await ClientCredentialStartup.prepare(
+                root: fixture.executionRoot,
+                configURL: fixture.configURL,
+                bundle: fixture.bundle,
+                profile: AppProfile(environment: [:]),
+                environment: environment)
+            Issue.record("Refused credential preparation was reported as ready")
+        } catch {
+            #expect((error as NSError).localizedRecoverySuggestion == refusal)
+        }
+    }
+
     @Test(arguments: ["default", "credential-fixture"])
     func `startup uses the matching bundled owner and explicit execution root`(_ profileName: String) async throws {
         let fixture = try Fixture()
@@ -110,6 +131,36 @@ struct ClientCredentialStartupTests {
             #expect(error.localizedDescription.contains("schema 36"))
         }
         #expect(!FileManager.default.fileExists(atPath: fixture.externalMarker.path))
+    }
+
+    @Test func `only a separately managed service is offered the CLI update`() {
+        let refusal = ClientCredentialStartup.GatewayServiceSchemaRefusal(message: "service recovery")
+        let external = GatewayLaunchAgentManager.InstalledServiceCLI(
+            prefix: ["/opt/homebrew/bin/node", "/opt/homebrew/lib/node_modules/openclaw/openclaw.mjs"],
+            sqliteLibrary: nil)
+        let serviceRecovery = AppDelegate.credentialStartupRecovery(for: refusal, installedService: external)
+        #expect(serviceRecovery == refusal.message)
+        #expect(AppDelegate.credentialStartupRecovery(for: refusal, installedService: nil) == nil)
+        #expect(AppDelegate.credentialStartupRecovery(
+            for: OpenClawNativeStateError("Local client credential schema does not match version 1"),
+            installedService: external) == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func `app-owned service keeps generic recovery when replacement is ineligible`(paused: Bool) {
+        let root = AppProfile.current.stateDirectoryURL().appendingPathComponent("runtime/old")
+        let installed = GatewayLaunchAgentManager.InstalledServiceCLI(
+            prefix: [root.appendingPathComponent("bin/bun").path,
+                     root.appendingPathComponent("lib/node_modules/openclaw/openclaw.mjs").path],
+            sqliteLibrary: nil)
+        #expect(installed.usesAppManagedCLI)
+        #expect(!StaleGatewayServiceReplacement.admits(
+            connectionMode: .local, hostsLocalGateway: true, isPaused: paused,
+            launchAgentUsesManagedCLI: installed.usesAppManagedCLI,
+            gatewayUpdateChannel: paused ? nil : "extended-stable", installPolicy: nil,
+            launchAgentWriteDisabled: false))
+        let refusal = ClientCredentialStartup.GatewayServiceSchemaRefusal(message: "run openclaw update")
+        #expect(AppDelegate.credentialStartupRecovery(for: refusal, installedService: installed) == nil)
     }
 
     private struct Fixture {
