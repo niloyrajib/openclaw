@@ -5,7 +5,10 @@ import { normalizeProfileName } from "../cli/profile-utils.js";
 import { hasErrnoCode } from "../infra/errno.js";
 import { resolveEnvironmentValue } from "../infra/process-env.js";
 import { getWindowsCmdExePath, getWindowsSystem32ExePath } from "../infra/windows-install-roots.js";
-import { encodeWindowsLauncherScript } from "../infra/windows-launcher-encoding.js";
+import {
+  decodeWindowsLauncherScript,
+  encodeWindowsLauncherScript,
+} from "../infra/windows-launcher-encoding.js";
 import { splitArgsPreservingQuotes } from "./arg-split.js";
 import {
   parseCmdScriptCommandLine,
@@ -13,7 +16,11 @@ import {
   stripTrailingCmdRedirections,
 } from "./cmd-argv.js";
 import { assertNoCmdLineBreak, parseCmdSetAssignment, renderCmdSetAssignment } from "./cmd-set.js";
-import { normalizeWindowsTaskIdentity, resolveGatewayWindowsTaskName } from "./constants.js";
+import {
+  normalizeWindowsTaskIdentity,
+  resolveGatewayServiceDescription,
+  resolveGatewayWindowsTaskName,
+} from "./constants.js";
 import { resolveGatewayTaskScriptPath as resolveTaskScriptPath } from "./paths.js";
 import { assertTaskInspectionDeadline, readTaskFile } from "./schtasks-inspection-deadline.js";
 import {
@@ -23,6 +30,7 @@ import {
 } from "./schtasks-state-probe.js";
 import { resolveWindowsServiceCommandProfile } from "./service-env-merge.js";
 import { ServiceInspectionError } from "./service-inspection-error.js";
+import { resolveTaskUser } from "./service-process-env.js";
 import type {
   GatewayServiceCommandConfig,
   GatewayServiceCommandSnapshot,
@@ -109,6 +117,13 @@ export function resolveTaskLauncherScriptPath(env: GatewayServiceEnv, scriptPath
   }
   const parsed = path.parse(scriptPath);
   return path.join(parsed.dir, `${parsed.name}.vbs`);
+}
+
+/** Selects the launcher that task installation will publish alongside its CMD script. */
+export function resolveTaskInstallLaunchPath(env: GatewayServiceEnv, scriptPath: string): string {
+  return env.OPENCLAW_SERVICE_KIND !== "node" && resolveTaskUser(env)
+    ? scriptPath
+    : resolveTaskLauncherScriptPath(env, scriptPath);
 }
 
 function assertStaticTaskPath(value: string): void {
@@ -638,6 +653,32 @@ export function buildStartupLauncherScript(params: {
     `start "" /min ${quoteCmdScriptArg(getWindowsCmdExePath())} /d /c ${quoteCmdScriptArg(params.scriptPath)}`,
   );
   return `${lines.join("\r\n")}\r\n`;
+}
+
+export function isGeneratedGatewayStartupCmd(
+  contents: Buffer,
+  env: GatewayServiceEnv,
+  scriptPath: string,
+): boolean {
+  const text = decodeWindowsLauncherScript({ buffer: contents });
+  const comment = text.split("\r\n", 2)[1] ?? "";
+  // Older releases included the version in the default or named-profile description.
+  const unversioned = comment.replace(
+    /( \(|, )v\d+\.\d+\.\d+(?:-[\w.-]+)?\)$/u,
+    (_suffix, prefix: string) => (prefix === ", " ? ")" : ""),
+  );
+  if (unversioned !== `rem ${resolveGatewayServiceDescription({ env })}`) {
+    return false;
+  }
+  const historical = `@echo off\r\n${comment}\r\nstart "" /min cmd.exe /d /c ${quoteCmdScriptArg(scriptPath)}\r\n`;
+  if (contents.equals(Buffer.from(historical))) {
+    return true;
+  }
+  const current = buildStartupLauncherScript({ description: comment.slice(4), scriptPath });
+  return (
+    text === current &&
+    contents.equals(encodeWindowsLauncherScript({ format: "cmd", content: current }))
+  );
 }
 
 function quoteVbsString(value: string): string {

@@ -7,15 +7,19 @@ import {
   getWindowsSystem32ExePath,
 } from "../infra/windows-install-roots.js";
 import { decodeWindowsLauncherScript } from "../infra/windows-launcher-encoding.js";
+import { quoteCmdScriptArg } from "./cmd-argv.js";
 import { execFileUtf8 } from "./exec-file.js";
 import { execSchtasks } from "./schtasks-exec.js";
 import {
   buildTaskScript,
+  buildStartupLauncherScript,
   buildHiddenLauncherScript,
   readScheduledTaskCommand,
   resolveTaskName,
+  resolveStartupEntryPaths,
   resolveTaskScriptPath,
   resolveTaskLauncherScriptPath,
+  resolveTaskInstallLaunchPath,
 } from "./schtasks-layout.js";
 import { buildScheduledTaskXml } from "./schtasks-xml.js";
 import {
@@ -27,7 +31,7 @@ import type {
   ServiceDefinitionDrift,
 } from "./service-audit-types.js";
 import { resolveTaskUser } from "./service-process-env.js";
-import type { GatewayServiceEnv } from "./service-types.js";
+import type { GatewayServiceCommandConfig, GatewayServiceEnv } from "./service-types.js";
 
 const WINDOWS_SID_RE = /^S-1-[\d-]+$/u;
 
@@ -54,6 +58,136 @@ async function resolveTaskAccountSid(
   );
   const sid = identity.stdout.trim();
   return identity.code === 0 && WINDOWS_SID_RE.test(sid) ? sid : undefined;
+}
+
+async function readWindowsScript(file: string): Promise<string> {
+  return decodeWindowsLauncherScript({ buffer: await fs.readFile(file) });
+}
+
+function scriptBody(text: string, env: GatewayServiceEnv): string {
+  return text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => {
+      const comment = /^(?:rem |')(.+)$/iu.exec(line)?.[1];
+      return line && !(comment && isInstallerServiceDescription(comment.trim(), env));
+    })
+    .join("\n");
+}
+
+async function matchesGeneratedTaskScript(
+  sourcePath: string,
+  command: GatewayServiceCommandConfig,
+  env: GatewayServiceEnv,
+): Promise<boolean> {
+  const normalize = (text: string) =>
+    scriptBody(text, env)
+      .split("\n")
+      .filter(
+        (line) =>
+          line !== 'set "OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER=1"' &&
+          line !==
+            'if not defined OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER set "OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER=cmd"',
+      )
+      .join("\n")
+      .replace(/(?: --task-supervisor)?(?:\s*<\s*NUL)?$/iu, "");
+  return normalize(await readWindowsScript(sourcePath)) === normalize(buildTaskScript(command));
+}
+
+async function matchesInstalledHiddenLauncher(
+  file: string,
+  scriptPath: string,
+  env: GatewayServiceEnv,
+  taskSupervisor: boolean,
+  required: boolean,
+): Promise<boolean> {
+  const text = await readWindowsScript(file).catch((error: unknown) => {
+    if (!required && hasErrnoCode(error, "ENOENT")) {
+      return undefined;
+    }
+    throw error;
+  });
+  if (text === undefined) {
+    return true;
+  }
+  const quoted = scriptPath.replaceAll('"', '""');
+  const candidates = [
+    `CreateObject("WScript.Shell").Run """${quoted}""", 0, False`,
+    `WScript.Quit CreateObject("WScript.Shell").Run("""${quoted}""", 0, True)`,
+    buildHiddenLauncherScript({ scriptPath, taskSupervisor }),
+  ];
+  const actual = scriptBody(text, env);
+  return candidates.some((candidate) => scriptBody(candidate, env) === actual);
+}
+
+/** A strictly selected Startup login item has no Task Scheduler XML. Audit the
+ * files the installer would replace, including any coexisting CMD/VBS entries. */
+export async function auditStartupEntryDefinition(
+  env: GatewayServiceEnv,
+  command: GatewayServiceCommandConfig,
+  findings: ServiceDefinitionDrift[],
+  expectedCommand?: GatewayServiceExpectedCommand,
+): Promise<void> {
+  const scriptPath = command.sourcePath;
+  if (
+    !scriptPath ||
+    path.win32.normalize(scriptPath).toLowerCase() !==
+      path.win32.normalize(resolveTaskScriptPath(env)).toLowerCase()
+  ) {
+    throw new Error("Startup service script is not the selected Gateway script.");
+  }
+  const selected = new Set(
+    resolveStartupEntryPaths(env).map((file) => path.win32.normalize(file).toLowerCase()),
+  );
+  if (
+    !command.startupEntryPaths?.length ||
+    command.startupEntryPaths.some(
+      (file) => !selected.has(path.win32.normalize(file).toLowerCase()),
+    )
+  ) {
+    throw new Error("Startup registration does not match the selected service.");
+  }
+  const unknown = (sourcePath: string, key: string) => {
+    findings.push({
+      kind: "unknown-edit",
+      key,
+      sourcePath,
+      reason: "Service file differs from the installer.",
+      message: `Windows Gateway service file ${key} contains unrecognized content.`,
+    });
+  };
+  if (!(await matchesGeneratedTaskScript(scriptPath, command, env))) {
+    unknown(scriptPath, "TaskScript");
+  }
+  const taskSupervisor = command.environment?.OPENCLAW_SERVICE_KIND === "gateway";
+  if (expectedCommand) {
+    const taskEnv = { ...env, ...expectedCommand.environment };
+    const plannedScript = resolveTaskScriptPath(taskEnv);
+    const launcher = resolveTaskInstallLaunchPath(taskEnv, plannedScript);
+    if (
+      launcher !== plannedScript &&
+      !(await matchesInstalledHiddenLauncher(launcher, plannedScript, env, taskSupervisor, false))
+    ) {
+      unknown(launcher, "TaskLauncher");
+    }
+  }
+  for (const file of command.startupEntryPaths) {
+    if (/\.vbs$/iu.test(file)) {
+      if (!(await matchesInstalledHiddenLauncher(file, scriptPath, env, taskSupervisor, true))) {
+        unknown(file, "StartupLauncher");
+      }
+    } else {
+      const actual = scriptBody(await readWindowsScript(file), env);
+      // April's installer invoked cmd.exe by name in the Startup folder.
+      const legacy = `@echo off\nstart "" /min cmd.exe /d /c ${quoteCmdScriptArg(scriptPath)}`;
+      if (
+        actual !== legacy &&
+        actual !== scriptBody(buildStartupLauncherScript({ scriptPath }), env)
+      ) {
+        unknown(file, "StartupLauncher");
+      }
+    }
+  }
 }
 
 export async function auditScheduledTaskDefinition(
@@ -326,54 +460,22 @@ export async function auditScheduledTaskDefinition(
   }
   if (expectedCommand) {
     const command = await readScheduledTaskCommand(env, { requireEffective: true, timeoutMs });
-    const normalize = (text: string) =>
-      text
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter((line) => {
-          const comment = /^(?:rem |')(.+)$/iu.exec(line)?.[1];
-          return (
-            line &&
-            !(comment && isInstallerServiceDescription(comment.trim(), env)) &&
-            line !== 'set "OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER=1"' &&
-            line !==
-              'if not defined OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER set "OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER=cmd"'
-          );
-        })
-        .join("\n")
-        .replace(/(?: --task-supervisor)?(?:\s*<\s*NUL)?$/iu, "");
-    const read = async (file: string) =>
-      decodeWindowsLauncherScript({ buffer: await fs.readFile(file) });
-    if (!command || normalize(await read(sourcePath)) !== normalize(buildTaskScript(command))) {
+    if (!command || !(await matchesGeneratedTaskScript(sourcePath, command, env))) {
       unknown("TaskScript", "The generated task script contains unrecognized behavior.");
     }
     if (
-      hiddenSelected ||
-      ((!taskUser || env.OPENCLAW_SERVICE_KIND === "node") &&
-        resolveTaskLauncherScriptPath({ ...env, ...expectedCommand.environment }, sourcePath) !==
-          sourcePath)
+      (hiddenSelected ||
+        resolveTaskInstallLaunchPath({ ...env, ...expectedCommand.environment }, sourcePath) !==
+          sourcePath) &&
+      !(await matchesInstalledHiddenLauncher(
+        hiddenPath,
+        sourcePath,
+        env,
+        command?.environment?.OPENCLAW_SERVICE_KIND === "gateway",
+        hiddenSelected,
+      ))
     ) {
-      const legacy = `CreateObject("WScript.Shell").Run """${sourcePath.replaceAll('"', '""')}""", 0, False`;
-      // 2026.9.3 emitted this waiting launcher before the supervisor environment marker.
-      const releasedWaiting = `WScript.Quit CreateObject("WScript.Shell").Run("""${sourcePath.replaceAll('"', '""')}""", 0, True)`;
-      const generated = buildHiddenLauncherScript({
-        scriptPath: sourcePath,
-        taskSupervisor: command?.environment?.OPENCLAW_SERVICE_KIND === "gateway",
-      });
-      const installedLauncher = await read(hiddenPath).catch((error: unknown) => {
-        if (!hiddenSelected && hasErrnoCode(error, "ENOENT")) {
-          return undefined;
-        }
-        throw error;
-      });
-      if (
-        installedLauncher !== undefined &&
-        ![legacy, releasedWaiting, generated].some(
-          (candidate) => normalize(candidate) === normalize(installedLauncher),
-        )
-      ) {
-        unknown("TaskLauncher", "The generated task launcher contains unrecognized behavior.");
-      }
+      unknown("TaskLauncher", "The generated task launcher contains unrecognized behavior.");
     }
   }
   return xml;

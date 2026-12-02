@@ -281,18 +281,19 @@ export function reportGatewayServiceFailure(
   runtime: RuntimeEnv,
   onFinding?: (finding: HealthFinding) => void,
 ): void {
+  const fixHint =
+    "Run openclaw gateway status --deep from the intended install/profile. Resolve the reported permission or configuration error, then rerun openclaw doctor --fix in an interactive terminal.";
   if (onFinding) {
     onFinding({
       checkId: "core/doctor/gateway-service",
       severity: "error",
       category: "fix-now",
       message,
-      fixHint:
-        "Run openclaw gateway status --deep from the intended install/profile. Resolve the reported permission or configuration error, then rerun openclaw doctor --fix in an interactive terminal.",
+      fixHint,
       docsUrl: "https://docs.openclaw.ai/cli/doctor/checks#gateway-and-service-repairs",
     });
   } else {
-    runtime.error(message);
+    runtime.error(`${message} ${fixHint}`);
   }
 }
 

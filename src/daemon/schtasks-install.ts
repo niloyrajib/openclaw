@@ -20,6 +20,7 @@ import { execSchtasks } from "./schtasks-exec.js";
 import {
   backupScheduledTaskDefinition,
   publishScheduledTaskFiles,
+  removeLegacyGatewayStartupCmd,
   type ScheduledTaskFileRecovery,
 } from "./schtasks-install-files.js";
 import {
@@ -30,7 +31,7 @@ import {
   quoteSchtasksArg,
   readScheduledTaskCommand,
   resolveStartupEntryPath,
-  resolveTaskLauncherScriptPath,
+  resolveTaskInstallLaunchPath,
   resolveTaskName,
   resolveTaskScriptPath,
   shouldFallbackToStartupEntry,
@@ -136,10 +137,7 @@ async function writeScheduledTaskScript(
 ) {
   const taskEnv = resolveScheduledTaskRenderEnv(env, environment);
   const scriptPath = resolveTaskScriptPath(taskEnv);
-  const taskLaunchPath =
-    taskEnv.OPENCLAW_SERVICE_KIND !== "node" && resolveTaskUser(taskEnv)
-      ? scriptPath
-      : resolveTaskLauncherScriptPath(taskEnv, scriptPath);
+  const taskLaunchPath = resolveTaskInstallLaunchPath(taskEnv, scriptPath);
   const taskDescription = resolveGatewayServiceDescription({
     env: taskEnv,
     description,
@@ -489,6 +487,23 @@ export async function installScheduledTask(
       return taskActivation;
     })();
     assertGatewayServiceUpdateCurrent();
+    if (
+      activation === "startup-fallback" &&
+      startupEntryInstalled &&
+      recovery &&
+      shouldUseHiddenWindowsTaskLauncher(activationEnv)
+    ) {
+      await removeLegacyGatewayStartupCmd(activationEnv, staged.scriptPath, recovery).catch(
+        (error: unknown) => {
+          if (error instanceof GatewayServiceAuthorityError) {
+            throw error;
+          }
+          warn(
+            "Windows login item installed. Could not check or remove its previous CMD launcher in the Startup folder.",
+          );
+        },
+      );
+    }
     if (activation !== "scheduled-task") {
       return { scriptPath: staged.scriptPath };
     }

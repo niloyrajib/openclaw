@@ -26,15 +26,140 @@ import {
 } from "./service-update-authority.js";
 import { readGatewayServiceState, resolveGatewayService } from "./service.js";
 
-/** Update repair shares the ordinary installer, retaining only facts needed for recovery. */
-export async function reconcileGatewayServiceDefinition(params: {
+type ReconciliationPlan = {
   env: GatewayServiceEnv;
   root: string | undefined;
   command: GatewayServiceCommandConfig | null;
+  /** Repeat the planner's registration read when it used native launcher metadata. */
+  readPlannedCommand?: () => Promise<GatewayServiceCommandConfig | null>;
   expectedCommand: GatewayServiceExpectedCommand;
-  install: (hooks: GatewayServiceDefinitionTransactionHooks) => Promise<void>;
   warn: (message: string) => void;
-}): Promise<GatewayServiceDefinitionBackupReceipt> {
+};
+
+async function inspectReconciliationPlan(
+  params: ReconciliationPlan,
+  command: GatewayServiceCommandConfig,
+  assertCurrent: () => void,
+  warn: (message: string) => void,
+) {
+  const current = params.readPlannedCommand
+    ? await params.readPlannedCommand()
+    : await resolveGatewayService().readCommand(params.env, { requireEffective: true });
+  assertCurrent();
+  if (!isDeepStrictEqual(current, command)) {
+    throw new Error("Gateway service definition changed during inspection.");
+  }
+  const roots = [params.root, readGatewayServiceUpdateOriginalRoot()].filter(
+    (root): root is string => Boolean(root),
+  );
+  const ownership = await Promise.all(
+    roots.map((root) => gatewayServiceCommandMatchesRoot(root, command)),
+  );
+  assertCurrent();
+  let matchesInstallation = ownership.includes(true);
+  const entrypoint = resolveServiceEntrypoint(command);
+  if (!matchesInstallation && params.root && entrypoint) {
+    // pnpm can delete the generation named by an older service definition.
+    const { isRetiredPnpmGenerationOfInstall } =
+      await import("../infra/update-global-pnpm-retired.js");
+    matchesInstallation = await isRetiredPnpmGenerationOfInstall({
+      entrypoint,
+      activeRoot: params.root,
+    });
+    assertCurrent();
+  }
+  if (!matchesInstallation) {
+    const state = await readGatewayServiceState(resolveGatewayService(), {
+      env: params.env,
+      requireEffective: true,
+    });
+    assertCurrent();
+    if (!isDeepStrictEqual(state.command, command)) {
+      throw new Error("Gateway service definition changed during inspection.");
+    }
+    const refreshRoot = await resolveGatewayServiceInstallationRefreshRoot({
+      root: params.root,
+      state,
+    });
+    assertCurrent();
+    const owned = refreshRoot && (await gatewayServiceCommandMatchesRoot(refreshRoot, command));
+    assertCurrent();
+    if (!owned) {
+      throw new Error("Gateway service belongs to an unknown or foreign installation.");
+    }
+  }
+  const audit = await auditGatewayServiceConfig({
+    env: params.env,
+    command,
+    expectedCommand: params.expectedCommand,
+  });
+  assertCurrent();
+  const preservePolicy: string[] = [];
+  for (const fact of audit.definitionDrift ?? []) {
+    if (fact.kind === "preserved") {
+      preservePolicy.push(fact.key);
+      warn(fact.message);
+    }
+  }
+  const edits =
+    audit.definitionDrift?.filter(
+      (fact) =>
+        fact.kind === "unknown-edit" &&
+        // Drop-ins are guarded inputs, never installer publication targets.
+        !(
+          process.platform === "linux" &&
+          command.sourcePath &&
+          fact.sourcePath !== command.sourcePath &&
+          fact.sourcePath &&
+          command.definitionPaths?.includes(fact.sourcePath)
+        ),
+    ) ?? [];
+  if (audit.definitionDriftError || edits.length) {
+    throw new Error(
+      [audit.definitionDriftError, ...edits.map((fact) => `${fact.key}: ${fact.message}`)]
+        .filter(Boolean)
+        .join(" "),
+    );
+  }
+  const preserveExecDelegation =
+    isUpdateOwnedGatewayServiceCommand() ||
+    isTruthyEnvValue(process.env.OPENCLAW_UPDATE_IN_PROGRESS);
+  const keys =
+    audit.definitionDrift
+      ?.filter(
+        (fact) =>
+          fact.kind === "outdated" &&
+          !(preserveExecDelegation && fact.key.startsWith("Service.Delegate")),
+      )
+      .map((fact) => fact.key) ?? [];
+  return { keys, preservePolicy };
+}
+
+/** Startup login items have no Scheduler XML. The Windows installer owns their
+ * file backups, registration takeover and rollback after the same plan checks. */
+export async function reconcileDoctorGatewayServiceDefinition(
+  params: ReconciliationPlan & {
+    command: GatewayServiceCommandConfig;
+    readPlannedCommand: () => Promise<GatewayServiceCommandConfig | null>;
+    install: (hooks?: GatewayServiceDefinitionTransactionHooks) => Promise<void>;
+  },
+): Promise<void> {
+  if (!params.command.startupEntryPaths?.length) {
+    await reconcileGatewayServiceDefinition(params);
+    return;
+  }
+  await withGatewayServiceOperationLock(params.env, async (assertCurrent) => {
+    await inspectReconciliationPlan(params, params.command, assertCurrent, params.warn);
+    await settleGatewayServiceRebind(assertCurrent, () => params.install());
+  });
+}
+
+/** Update repair shares the ordinary installer, retaining only facts needed for recovery. */
+export async function reconcileGatewayServiceDefinition(
+  params: ReconciliationPlan & {
+    install: (hooks: GatewayServiceDefinitionTransactionHooks) => Promise<void>;
+  },
+): Promise<GatewayServiceDefinitionBackupReceipt> {
   return await withGatewayServiceOperationLock(params.env, async (assertCurrent) => {
     let warningIndex = 0;
     const warn = (message: string) => {
@@ -71,97 +196,12 @@ export async function reconcileGatewayServiceDefinition(params: {
       command,
       assertCurrent,
       inspect: async () => {
-        const current = await resolveGatewayService().readCommand(params.env, {
-          requireEffective: true,
-        });
-        assertCurrent();
-        if (!isDeepStrictEqual(current, command)) {
-          throw new Error("Gateway service definition changed during inspection.");
-        }
-        const roots = [params.root, readGatewayServiceUpdateOriginalRoot()].filter(
-          (root): root is string => Boolean(root),
-        );
-        const ownership = await Promise.all(
-          roots.map((root) => gatewayServiceCommandMatchesRoot(root, command)),
-        );
-        assertCurrent();
-        let matchesInstallation = ownership.includes(true);
-        const entrypoint = resolveServiceEntrypoint(command);
-        if (!matchesInstallation && params.root && entrypoint) {
-          // pnpm can delete the generation named by an older service definition.
-          const { isRetiredPnpmGenerationOfInstall } =
-            await import("../infra/update-global-pnpm-retired.js");
-          matchesInstallation = await isRetiredPnpmGenerationOfInstall({
-            entrypoint,
-            activeRoot: params.root,
-          });
-          assertCurrent();
-        }
-        if (!matchesInstallation) {
-          const state = await readGatewayServiceState(resolveGatewayService(), {
-            env: params.env,
-            requireEffective: true,
-          });
-          assertCurrent();
-          if (!isDeepStrictEqual(state.command, command)) {
-            throw new Error("Gateway service definition changed during inspection.");
-          }
-          const refreshRoot = await resolveGatewayServiceInstallationRefreshRoot({
-            root: params.root,
-            state,
-          });
-          assertCurrent();
-          const owned =
-            refreshRoot && (await gatewayServiceCommandMatchesRoot(refreshRoot, command));
-          assertCurrent();
-          if (!owned) {
-            throw new Error("Gateway service belongs to an unknown or foreign installation.");
-          }
-        }
-        const audit = await auditGatewayServiceConfig({
-          env: params.env,
+        ({ keys, preservePolicy } = await inspectReconciliationPlan(
+          params,
           command,
-          expectedCommand: params.expectedCommand,
-        });
-        assertCurrent();
-        preservePolicy = [];
-        for (const fact of audit.definitionDrift ?? []) {
-          if (fact.kind === "preserved") {
-            preservePolicy.push(fact.key);
-            warn(fact.message);
-          }
-        }
-        const edits =
-          audit.definitionDrift?.filter(
-            (fact) =>
-              fact.kind === "unknown-edit" &&
-              // Drop-ins are guarded inputs, never installer publication targets.
-              !(
-                process.platform === "linux" &&
-                command.sourcePath &&
-                fact.sourcePath !== command.sourcePath &&
-                fact.sourcePath &&
-                command.definitionPaths?.includes(fact.sourcePath)
-              ),
-          ) ?? [];
-        if (audit.definitionDriftError || edits.length) {
-          throw new Error(
-            [audit.definitionDriftError, ...edits.map((fact) => `${fact.key}: ${fact.message}`)]
-              .filter(Boolean)
-              .join(" "),
-          );
-        }
-        const preserveExecDelegation =
-          isUpdateOwnedGatewayServiceCommand() ||
-          isTruthyEnvValue(process.env.OPENCLAW_UPDATE_IN_PROGRESS);
-        keys =
-          audit.definitionDrift
-            ?.filter(
-              (fact) =>
-                fact.kind === "outdated" &&
-                !(preserveExecDelegation && fact.key.startsWith("Service.Delegate")),
-            )
-            .map((fact) => fact.key) ?? [];
+          assertCurrent,
+          warn,
+        ));
       },
     }).catch((error: unknown) => {
       if (hasCommandProcessCleanupError(error)) {

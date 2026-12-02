@@ -13,7 +13,12 @@ import { buildLaunchAgentPlist } from "./launchd-plist.js";
 import { decodeLaunchAgentPlistFixture } from "./launchd-plist.test-support.js";
 import { resolveGatewaySupervisorLogPaths } from "./restart-logs.js";
 import { installScheduledTask } from "./schtasks-install.js";
-import { buildHiddenLauncherScript, buildTaskScript } from "./schtasks-layout.js";
+import {
+  buildHiddenLauncherScript,
+  buildStartupLauncherScript,
+  buildTaskScript,
+  resolveStartupEntryPath,
+} from "./schtasks-layout.js";
 import { buildScheduledTaskXml } from "./schtasks-xml.js";
 import { restoreGatewayServiceDefinitionBackup } from "./service-definition-backup.js";
 import { fixture, native, readRetainedReceipt } from "./service-definition-backup.test-support.js";
@@ -118,6 +123,51 @@ it.each(["linux", "darwin", "win32"] as const)(
   },
 );
 
+it("passes a verified Startup runtime repair to the installer and preserves launcher edits", async () => {
+  const f = await fixture("win32");
+  const entry = resolveStartupEntryPath(f.env, "cmd");
+  const command = { ...f.command, startupEntryPaths: [entry] };
+  const expected = {
+    ...f.command,
+    programArguments: ["/new/node.exe", ...f.command.programArguments.slice(1)],
+  };
+  await fs.writeFile(f.sourcePath, buildTaskScript(f.command));
+  await fs.mkdir(path.dirname(entry), { recursive: true });
+  await fs.writeFile(entry, buildStartupLauncherScript({ scriptPath: f.sourcePath }));
+  native.task.mockResolvedValue({
+    code: 1,
+    stdout: "",
+    stderr: "The system cannot find the file specified.",
+  });
+  await fs.writeFile(f.sourcePath.replace(/\.cmd$/u, ".vbs"), 'WScript.Echo "Local launcher"');
+  const install = vi.fn(async () => {});
+  const service = createMockGatewayService({ readCommand: async () => command, install });
+  const error = vi.fn();
+  const repair = () =>
+    installDoctorGatewayService({
+      service,
+      command,
+      repair: { kind: "config", root: "/old" },
+      args: { ...expected, env: f.env, stdout: new PassThrough() },
+      runtime: { log: vi.fn(), error, exit: vi.fn() },
+    });
+  await repair();
+  expect(error).not.toHaveBeenCalled();
+  expect(install).toHaveBeenCalledWith(
+    expect.objectContaining({
+      programArguments: expected.programArguments,
+      definitionTransaction: undefined,
+    }),
+  );
+
+  // Without a task user, the hidden plan overwrites the VBS beside gateway.cmd.
+  delete f.env.USERNAME;
+  install.mockClear();
+  await repair();
+  expect(install).not.toHaveBeenCalled();
+  expect(error).toHaveBeenCalledWith(expect.stringContaining("TaskLauncher"));
+});
+
 it.each(["migrated", "registration-rejected"])(
   "recovers legacy task repair: %s",
   async (outcome) => {
@@ -157,11 +207,13 @@ it.each(["migrated", "registration-rejected"])(
       warnings.push(String(message));
     });
     const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+    const registered = { ...f.command, workingDirectory: directory, managedDefinition: f.command };
     await installDoctorGatewayService({
       service: createMockGatewayService({
+        readCommand: async (_env, options) => (options?.requireLoaded ? registered : f.command),
         install: async (args) => void (await installScheduledTask(args)),
       }),
-      command: f.command,
+      command: registered,
       maintenance: { assertCurrent: f.assertCurrent, assertReadCurrent: f.assertCurrent },
       repair: { kind: "definition", root: "/old" },
       args: { ...f.command, env: f.env, stdout: new PassThrough() },

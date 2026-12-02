@@ -163,6 +163,32 @@ describe("maybeRepairGatewayServiceConfig", () => {
     savedEnv.restore();
   });
 
+  it("reports an unreadable Windows registration before offering a repair", async () => {
+    mockProcessPlatform("win32");
+    mocks.readCommand.mockRejectedValueOnce(new Error("private launcher contents"));
+    mocks.auditGatewayServiceConfig.mockResolvedValue({ ok: true, issues: [] });
+    const onFinding = vi.fn();
+    await maybeRepairGatewayServiceConfig(
+      { gateway: {} },
+      "local",
+      makeDoctorIo(),
+      makeDoctorPrompts(),
+      {
+        writeConfig: mocks.writeConfig,
+        onFinding,
+      },
+    );
+
+    expect(onFinding).toHaveBeenCalledWith(
+      expect.objectContaining({
+        severity: "error",
+        message: "SERVICE_DEFINITION_UNKNOWN: Service definition cannot be safely inspected.",
+        fixHint: expect.stringContaining("gateway status --deep"),
+      }),
+    );
+    expectNoServiceWrite("writeConfig", "install");
+  });
+
   it("reports a host-only timeout without offering service repair", async () => {
     const command = createGatewayCommand("/opt/openclaw/dist/index.js");
     mocks.readCommand.mockResolvedValue(command);
