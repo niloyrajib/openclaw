@@ -10,8 +10,13 @@ function createUnownedAppliedLoggingConfig():
 }
 
 function createLoggingState() {
+  const workerLevels: {
+    sqliteWorkerFileLevel?: Int32Array<SharedArrayBuffer>;
+    publishedSqliteWorkerFileLevel?: Int32Array<SharedArrayBuffer>;
+  } = {};
   return {
     appliedConfig: createUnownedAppliedLoggingConfig(),
+    ...workerLevels,
     cachedLogger: null as unknown,
     cachedSettings: null as unknown,
     cachedConsoleSettings: null as unknown,

@@ -4,7 +4,7 @@ import { parentPort } from "node:worker_threads";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { scheduleOpenClawCompileCacheFlush } from "../../node-compile-cache.mjs";
 import { routeLogsToStderr } from "../logging/console.js";
-import { flushLogger } from "../logging/logger.js";
+import { bindSqliteWorkerFileLogLevel, flushLogger } from "../logging/logger.js";
 import { drainProcessOutput } from "../process/output-drain.js";
 import {
   encodeOpenClawStateWorkerError,
@@ -211,6 +211,9 @@ export function startHostedWorker(endpoint?: HostedWorkerEndpoint): void {
     let openNotEntered = false;
     let commandAdmissionRefused = false;
     try {
+      if (request.type === "open" && request.fileLogLevel) {
+        bindSqliteWorkerFileLogLevel(request.fileLogLevel);
+      }
       if (request.postgresPool) {
         bindPostgresPool(request.postgresPool);
       }

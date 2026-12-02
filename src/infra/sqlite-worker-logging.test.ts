@@ -5,6 +5,7 @@ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { withConsoleLogsRoutedToStderrForJson } from "../cli/json-output-mode.js";
 import { withProgress } from "../cli/progress.js";
 import { createCliTtyMock } from "../cli/test-runtime-capture.js";
+import { applyLoggingConfig, resetLogger } from "../logging/logger.js";
 import { defaultRuntime } from "../runtime.js";
 import { SqliteWorkerBroker } from "./sqlite-worker-broker.js";
 import type { LoggingOperations } from "./sqlite-worker-logging.test-support.js";
@@ -14,6 +15,7 @@ const tty = createCliTtyMock([process.stderr]);
 afterEach(() => {
   tty.restore();
   vi.unstubAllEnvs();
+  resetLogger();
   vi.restoreAllMocks();
 });
 
@@ -72,4 +74,36 @@ it("persists worker diagnostics through backend close without contaminating JSON
     ...Array.from({ length: 128 }, (_, index) => `worker teardown diagnostic ${index}`),
     "worker fixture close",
   ]);
+});
+
+it("starts a worker at the already-reloaded file log level", async () => {
+  const root = tempDirs.make("openclaw-worker-logging-reload-");
+  const databasePath = path.join(root, "fixture.sqlite");
+  const logFile = path.join(root, "worker.log");
+  await fs.writeFile(databasePath, "");
+  vi.stubEnv("OPENCLAW_STATE_DIR", root);
+  vi.stubEnv("OPENCLAW_LOG_LEVEL", undefined);
+  vi.stubEnv("OPENCLAW_TEST_FILE_LOG", "1");
+  applyLoggingConfig({ level: "info" });
+
+  const broker = new SqliteWorkerBroker();
+  try {
+    const store = await broker.open<LoggingOperations>({
+      moduleUrl: new URL("./sqlite-worker-logging.test-support.ts", import.meta.url),
+      databasePath,
+      input: { logFile, level: "debug" },
+    });
+    if (!store) {
+      throw new Error("Expected fixture worker to open");
+    }
+    applyLoggingConfig({ level: "debug" });
+    await store.execute({ type: "echo", input: "ready" });
+    await store.close();
+
+    const records = await fs.readFile(logFile, "utf8");
+    expect(records).not.toContain("worker fixture open");
+    expect(records).toContain("worker fixture execute");
+  } finally {
+    await broker.close();
+  }
 });

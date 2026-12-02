@@ -1,6 +1,7 @@
 import { deserialize, serialize } from "node:v8";
 import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
 import { sleepWithAbort } from "@openclaw/retry";
+import { getSqliteWorkerFileLogLevel } from "../logging/logger.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { notifyListeners } from "../shared/listeners.js";
 import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "../state/openclaw-state-db-contract.js";
@@ -271,6 +272,9 @@ export async function dispatchSqliteWorkerJob(
     job.request.requestCustody = job.custody.descriptor;
     const request = prepareSqliteWorkerRequest(job);
     assertDispatchable();
+    if (request.type === "open") {
+      request.fileLogLevel = getSqliteWorkerFileLogLevel();
+    }
     const selection = request.stateContext?.databaseEngineSelection;
     if (!slot.postgresPoolSent && (request.type === "open" || selection)) {
       // An existing process pool can outlive the selection that created it.

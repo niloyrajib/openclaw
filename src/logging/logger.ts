@@ -21,7 +21,13 @@ import { DEFAULT_POSIX_TMP_ROOT } from "../infra/tmp-openclaw-dir.js";
 import { readParsedField } from "../utils/string-readers.js";
 import { invalidateLoggingConfigCache, readLoggingConfig } from "./config.js";
 import { resolveEnvLogLevelOverride } from "./env-log-level.js";
-import { type LogLevel, isLogLevelEnabled, levelToMinLevel, normalizeLogLevel } from "./levels.js";
+import {
+  ALLOWED_LOG_LEVELS,
+  type LogLevel,
+  isLogLevelEnabled,
+  levelToMinLevel,
+  normalizeLogLevel,
+} from "./levels.js";
 import {
   isLegacyRollingLogFilePath,
   resolveRollingLogFilePathForDate,
@@ -73,6 +79,21 @@ export function applyLoggingConfig(config: OpenClawConfig["logging"] | undefined
   loggingState.appliedConfig = config;
   invalidateLoggingConfigCache();
   invalidateLoggerSettings();
+  const workerLevel = loggingState.publishedSqliteWorkerFileLevel;
+  if (workerLevel) {
+    Atomics.store(workerLevel, 0, ALLOWED_LOG_LEVELS.indexOf(getFileLogLevel()));
+  }
+}
+
+// Workers read the host's effective level without a message per reload or log line.
+export function getSqliteWorkerFileLogLevel(): Int32Array<SharedArrayBuffer> {
+  return (loggingState.publishedSqliteWorkerFileLevel ??= new Int32Array(
+    new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+  ).fill(ALLOWED_LOG_LEVELS.indexOf(getFileLogLevel())));
+}
+
+export function bindSqliteWorkerFileLogLevel(level: Int32Array<SharedArrayBuffer>): void {
+  loggingState.sqliteWorkerFileLevel = level;
 }
 
 const MAX_DIAGNOSTIC_LOG_ATTRIBUTE_COUNT = 32;
@@ -476,11 +497,14 @@ function getRuntimeSettings(): ResolvedRuntimeSettings {
 }
 
 export function isFileLogLevelEnabled(level: LogLevel): boolean {
-  return isLogLevelEnabled(level, getRuntimeSettings().level);
+  return isLogLevelEnabled(level, getFileLogLevel());
 }
 
 export function getFileLogLevel(): LogLevel {
-  return getRuntimeSettings().level;
+  const workerLevel = loggingState.sqliteWorkerFileLevel;
+  return (
+    (workerLevel && ALLOWED_LOG_LEVELS[Atomics.load(workerLevel, 0)]) ?? getRuntimeSettings().level
+  );
 }
 
 type SubLoggerSettings = NonNullable<Parameters<TsLogger<LogObj>["getSubLogger"]>[0]>;
@@ -532,14 +556,14 @@ function buildLogger(): TsLogger<LogObj> {
     minLevel: levelToMinLevel("fatal"),
     type: "hidden", // no ansi formatting
   });
-  inheritLogLevel(logger, () => levelToMinLevel(getRuntimeSettings().level));
+  inheritLogLevel(logger, () => levelToMinLevel(getFileLogLevel()));
   logger.attachTransport({
     // OpenClaw owns JSON serialization; tslog's formatted line is unused.
     format: () => "",
     write: (logObj: LogObj) => {
       try {
         const settings = getRuntimeSettings();
-        if (settings.level === "silent") {
+        if (getFileLogLevel() === "silent") {
           return;
         }
         const targetPreparation = getRuntimeFileTarget(settings);
