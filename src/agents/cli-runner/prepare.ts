@@ -159,7 +159,6 @@ import {
   hasCliSessionTranscript,
   loadCliSessionHistoryMessages,
   loadCliSessionPromptContext,
-  resolveAutoCliSessionReseedHistoryChars,
 } from "./session-history.js";
 import { captureCliRunToolAuthority } from "./tool-authority.js";
 import {
@@ -556,7 +555,6 @@ async function prepareCliRunContextWithinReadFence(
   }
   const selectedModel = params.requesterModel ?? boundModel;
   const modelDisplay = `${selectedModel.provider}/${selectedModel.model}`;
-  const isClaudeCli = isClaudeCliBackendId(params.provider);
   // A CLI-native alias (Claude Code's `fable`) sizes context from the model the
   // CLI's own menu resolves it to; OpenClaw keeps no alias table of its own.
   const requestedContextModelId = params.nativeModelId ?? modelId;
@@ -608,9 +606,6 @@ async function prepareCliRunContextWithinReadFence(
   const promptBuildRestrictsTools =
     promptBuildToolsAllow !== undefined &&
     !promptBuildToolsAllow.some((toolName) => normalizeToolPolicyName(toolName) === "*");
-  const autoReseedHistoryChars = isClaudeCli
-    ? resolveAutoCliSessionReseedHistoryChars(contextWindowInfo.tokens)
-    : undefined;
 
   const sessionLabel = params.sessionKey ?? params.sessionId;
   const canonicalWorkspace = resolveUserPath(
@@ -1494,9 +1489,11 @@ async function prepareCliRunContextWithinReadFence(
     }
     const openClawHistoryPrompt = shouldPrepareOpenClawHistoryPrompt
       ? buildCliSessionHistoryPrompt({
-          messages: sessionPromptContext?.reseedMessages ?? [],
+          history: sessionPromptContext,
           prompt: historyPromptCurrentTurn,
-          maxHistoryChars: autoReseedHistoryChars,
+          maxBytes: contextWindowInfo.tokens, // a quarter of the window at 4 bytes per token
+          sessionKey: params.sessionKey,
+          historyToolAvailable: promptTools.some((tool) => tool.name === "sessions_history"),
         })
       : undefined;
     systemPrompt = skipsTurnPrefix

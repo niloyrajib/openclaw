@@ -29,10 +29,12 @@ import { SessionManager } from "../../sessions/session-manager.js";
 import { SettingsManager } from "../../sessions/settings-manager.js";
 import { transformTransportMessages } from "../../transport-message-transform.js";
 import { createPromptCacheRequestObserver } from "../prompt-cache-request-observer.js";
+import { isModelSwitchTurn } from "../replay-session-state.js";
 import { createToolResultPromptProjectionState } from "../session-prompt-state.js";
 import { prepareEmbeddedAttemptHistory } from "./attempt-history-prepare.js";
 import { normalizeMessagesForLlmBoundary } from "./attempt-llm-boundary.js";
 import { boundForkWorkingContext } from "./fork-working-context.js";
+import { resolveSessionBoundaryPromptCacheKey } from "./session-boundary-prompt-cache-key.js";
 
 // mock-isolation: Count repeated history hashing while preserving native digests.
 vi.mock("node:crypto", { spy: true });
@@ -554,3 +556,61 @@ it.each([
     );
   },
 );
+
+it("persists one switch boundary that the switch turn's prompt-cache key already counts", async () => {
+  const fixture = createFixture();
+  const id = fixture.entry.sessionId;
+  mocks.readEntry.mockResolvedValue({ sessionId: id, updatedAt: 1 });
+  const reply = createAssistantOutput(model);
+  reply.content = [{ type: "text", text: "GOAL noted." }];
+  const manager = SessionManager.fromEntries([
+    { type: "session", version: 3, id, cwd: "/synthetic" },
+    {
+      type: "custom",
+      id: "snap",
+      parentId: null,
+      customType: "model-snapshot",
+      data: { timestamp: 1, provider: "cliproxy", modelApi: "anthropic-messages", modelId: "opus" },
+    },
+    {
+      type: "message",
+      id: "u1",
+      parentId: "snap",
+      message: { role: "user", content: "GOAL_TOKEN aurora-7", timestamp: 1 },
+    },
+    { type: "message", id: "a1", parentId: "u1", message: reply },
+    {
+      type: "message",
+      id: "u2",
+      parentId: "a1",
+      message: { role: "user", content: "Switch now", timestamp: 2 },
+    },
+  ]);
+  fixture.agent.state.messages = (await manager[sessionManagerReadInitialContext]()).messages;
+  Object.assign(fixture.input.prepared.sessionRuntime, { sessionManager: manager });
+  Object.assign(fixture.input.prepared.toolCatalog.toolSearchRunPlan, {
+    capabilityToolNames: new Set(["sessions_history"]),
+  });
+  Object.assign(fixture.input.attempt, {
+    model: { api: "openai-responses", id: "gpt-5.5" },
+    modelId: "gpt-5.5",
+    provider: "openai",
+  });
+  // Session preparation keys the request before history preparation writes the boundary;
+  // the next turn derives its key from the persisted count, so the two must agree.
+  const cacheKey = (boundaryCount: number) =>
+    resolveSessionBoundaryPromptCacheKey({ api: "openai-responses", boundaryCount, sessionId: id });
+  const switchTurnKey = cacheKey(
+    manager.getBoundaryCount() + (isModelSwitchTurn(manager, fixture.input.attempt) ? 1 : 0),
+  );
+
+  await prepareEmbeddedAttemptHistory(fixture.input, fixture.assertActive);
+
+  expect(manager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+  const [summary, ...kept] = fixture.agent.state.messages;
+  expect(summary).toMatchObject({ role: "compactionSummary" });
+  expect(Reflect.get(summary!, "summary")).toMatch(/^\[OpenClaw context handoff\]/);
+  expect(kept).toMatchObject([{ role: "user", content: "Switch now" }]);
+  expect(cacheKey(manager.getBoundaryCount())).toBe(switchTurnKey);
+  expect(switchTurnKey).toBe(`${id}:1`);
+});
