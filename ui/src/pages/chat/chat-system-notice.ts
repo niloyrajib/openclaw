@@ -150,6 +150,9 @@ export function projectChatSystemNotice(
       ];
     }
   }
+  if (raw?.customType === "openclaw.project-move") {
+    return [{ kind: "notice", key: item.key, text: "", timestamp: 0, projectMove: raw }];
+  }
   const provenance = asRecord(raw?.provenance);
   const agentUpdate = provenance?.kind === "inter_session";
   const cancelled = pending?.status === "cancelled";
