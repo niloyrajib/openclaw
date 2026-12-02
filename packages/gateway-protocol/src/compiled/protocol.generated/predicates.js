@@ -15168,7 +15168,11 @@ var External = [
       check_64(value.restrictToSpawned)) &&
     (value.agentToAgent === void 0 || !("agentToAgent" in value) || check_2273(value.agentToAgent)),
   check_2270 = (value) =>
-    check_2271(value) || check_2272(value) || check_134(value) || check_226(value),
+    check_2271(value) ||
+    check_2272(value) ||
+    check_71(value) ||
+    check_134(value) ||
+    check_226(value),
   check_2271 = (value) => typeof value == "string" && value === "self",
   check_2272 = (value) => typeof value == "string" && value === "tree",
   check_2273 = (value) =>

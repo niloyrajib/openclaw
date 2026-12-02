@@ -13,8 +13,14 @@ import {
   resolveConfiguredSessionStoreTargets,
   type SessionStoreTarget,
 } from "../../config/sessions/targets.js";
+import type { SessionEntry } from "../../config/sessions/types.js";
+import { resolveSessionChannelScope } from "../../plugin-sdk/session-visibility-internal.js";
 import { createAgentToAgentPolicy } from "../../plugin-sdk/session-visibility.js";
 import { isIncognitoSessionKey, parseAgentSessionKey } from "../../routing/session-key.js";
+import {
+  deliveryContextFromSession,
+  sessionDeliveryOrigin,
+} from "../../utils/delivery-context.read.js";
 import {
   toProjectedSessionSharingTarget,
   withReadySessionRows,
@@ -38,6 +44,17 @@ export async function searchRecallSessionTranscripts(params: {
 }): Promise<void> {
   const { projection, recall } = params;
   const metadata = { metadataOnly: true };
+  const channelScopeFor = (row: {
+    key: string;
+    entry: Pick<SessionEntry, "chatType" | "space" | "delivery">;
+  }) =>
+    resolveSessionChannelScope({
+      key: row.key,
+      chatType: row.entry.chatType,
+      space: row.entry.space,
+      origin: sessionDeliveryOrigin(row.entry),
+      deliveryContext: deliveryContextFromSession(row.entry),
+    });
   const prepareTargets = () =>
     withReadySessionRows(
       projection,
@@ -54,13 +71,28 @@ export async function searchRecallSessionTranscripts(params: {
             .physicalPaths(target.storePath, target.agentId)
             .some((path) => scope.paths.has(path)),
         );
-        return { targets, revision: projection.sharingRevision };
+        const requester = read.describe({
+          agentId: recall.requesterAgentId,
+          key: recall.requesterSessionKey,
+        });
+        return {
+          targets,
+          revision: projection.sharingRevision,
+          requester: requester
+            ? { sessionId: requester.entry.sessionId, channelScope: channelScopeFor(requester) }
+            : undefined,
+        };
       },
     );
-  const authorize = (target: SessionStoreTarget, keys: string[], read: SessionRowReadView) => {
+  const authorize = (
+    target: SessionStoreTarget,
+    keys: string[],
+    read: SessionRowReadView,
+    requesterChannelScope?: ReturnType<typeof resolveSessionChannelScope>,
+  ) => {
     const { cfg, policyConfig, rowContext } = read.state;
     const context = resolveSessionToolContext({
-      config: cfg,
+      config: policyConfig,
       agentId: recall.requesterAgentId,
       agentSessionKey: recall.requesterSessionKey,
       sandboxed: recall.sandboxed,
@@ -89,6 +121,7 @@ export async function searchRecallSessionTranscripts(params: {
         mainSessionKey: policy.mainSessionKey,
         visibility: policy.sessionVisibility,
         a2aPolicy: policy.a2aPolicy,
+        requesterChannelScope,
       }),
     );
     const now = Date.now();
@@ -149,20 +182,93 @@ export async function searchRecallSessionTranscripts(params: {
         return false;
       }
       return guards.every(
-        (guard) => guard.check({ key, agentId: row.agentId, childOwnerSessionKeys }).allowed,
+        (guard) =>
+          guard.check({
+            key,
+            agentId: row.agentId,
+            childOwnerSessionKeys,
+            channelScope: channelScopeFor(row),
+          }).allowed,
       );
     });
   };
-  const filter = (target: SessionStoreTarget, keys: string[]) =>
-    withReadySessionRows(
-      projection,
-      () => keys.map((key) => ({ ...target, key })),
-      (read) => authorize(target, keys, read),
-      metadata,
-    );
+  const targetIdentity = (target: SessionStoreTarget, key: string) =>
+    JSON.stringify([target.agentId, target.storePath, key]);
   const limit = params.limit ?? 10;
+  const admission = await prepareTargets();
+  const admittedSessionIds = new Map<string, string>();
+  const requesterRetained = (read: SessionRowReadView) => {
+    const row = read.describe({
+      agentId: recall.requesterAgentId,
+      key: recall.requesterSessionKey,
+    });
+    return (
+      row !== undefined &&
+      row.entry.sessionId === admission.requester?.sessionId &&
+      row.entry.archivedAt === undefined &&
+      !row.entry.incognito
+    );
+  };
+  const targetRetained = (
+    target: SessionStoreTarget,
+    key: string,
+    sessionId: string | undefined,
+    read: SessionRowReadView,
+  ) => {
+    const admittedSessionId = admittedSessionIds.get(targetIdentity(target, key));
+    const row = read.describe({ ...target, key });
+    return (
+      admittedSessionId !== undefined &&
+      sessionId === admittedSessionId &&
+      row?.entry.sessionId === admittedSessionId &&
+      row.entry.archivedAt === undefined &&
+      !row.entry.incognito
+    );
+  };
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { targets, revision } = await prepareTargets();
+    const prepared =
+      recall.visibility === "channel" || attempt === 0 ? admission : await prepareTargets();
+    const { targets, requester } = prepared;
+    const revision =
+      recall.visibility === "channel" && attempt > 0
+        ? projection.sharingRevision
+        : prepared.revision;
+    const filter = (target: SessionStoreTarget, keys: string[]) =>
+      withReadySessionRows(
+        projection,
+        () => keys.map((key) => ({ ...target, key })),
+        (read) => {
+          if (recall.visibility === "channel" && attempt > 0) {
+            // Sharing retries keep the initial authority; only identity and archive fences remain.
+            return requesterRetained(read)
+              ? keys.map((key) =>
+                  targetRetained(
+                    target,
+                    key,
+                    admittedSessionIds.get(targetIdentity(target, key)),
+                    read,
+                  ),
+                )
+              : keys.map(() => false);
+          }
+          const allowed = authorize(target, keys, read, requester?.channelScope);
+          if (recall.visibility === "channel") {
+            for (const [index, key] of keys.entries()) {
+              if (!allowed[index]) {
+                continue;
+              }
+              const row = read.describe({ ...target, key });
+              if (row && row.entry.archivedAt === undefined && !row.entry.incognito) {
+                admittedSessionIds.set(targetIdentity(target, key), row.entry.sessionId);
+              } else {
+                allowed[index] = false;
+              }
+            }
+          }
+          return allowed;
+        },
+        metadata,
+      );
     const pages: Array<{
       target: SessionStoreTarget;
       page: Awaited<ReturnType<typeof searchSessionTranscripts>>;
@@ -192,13 +298,28 @@ export async function searchRecallSessionTranscripts(params: {
         if (revision !== projection.sharingRevision) {
           return false;
         }
-        const current = pages.filter(({ target, page }) =>
-          authorize(
-            target,
-            page.hits.map((hit) => hit.sessionKey),
-            read,
-          ).every(Boolean),
-        );
+        const requesterCurrent = recall.visibility !== "channel" || requesterRetained(read);
+        const current = requesterCurrent
+          ? pages.flatMap(({ target, page }) => {
+              if (recall.visibility !== "channel") {
+                const visible = authorize(
+                  target,
+                  page.hits.map((hit) => hit.sessionKey),
+                  read,
+                );
+                return visible.every(Boolean) ? [{ page }] : [];
+              }
+              const hits = page.hits.filter((hit) =>
+                targetRetained(target, hit.sessionKey, hit.sessionId, read),
+              );
+              // Counts and flags describe the whole worker page. Withhold them when rows drop.
+              const authorizedPage: typeof page =
+                hits.length === page.hits.length
+                  ? page
+                  : { hits, indexing: false, truncated: false };
+              return [{ page: authorizedPage }];
+            })
+          : [];
         if (revision !== projection.sharingRevision) {
           return false;
         }
