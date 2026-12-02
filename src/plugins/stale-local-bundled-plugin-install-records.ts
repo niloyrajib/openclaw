@@ -1,4 +1,5 @@
 // Detects stale local bundled plugin install records.
+import fs from "node:fs";
 import path from "node:path";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
 import { resolveUserPath } from "../utils.js";
@@ -7,7 +8,7 @@ import { normalizeBundledLookupPath } from "./bundled-load-path-aliases.js";
 import { resolveBundledPluginSources, type BundledPluginSource } from "./bundled-sources.js";
 import { isBundledPluginInsideDevSourceRoot } from "./dev-source-root.js";
 
-/** Stale install record that points at old compiled bundled plugin output. */
+/** Stale install record that points at old or deleted compiled bundled plugin output. */
 export type StaleLocalBundledPluginInstallRecord = {
   pluginId: string;
   record: PluginInstallRecord;
@@ -29,9 +30,24 @@ function primaryInstallRecordPath(record: PluginInstallRecord): string | null {
   return null;
 }
 
+// A deleted root leaves no ownership evidence, but nothing can load from it either.
+// Only compiled output under the current plugin's directory name qualifies, so a
+// missing source checkout (extensions/<id>) keeps its record until it comes back.
+function isDeletedCompiledBundleRoot(stalePath: string, bundledPath: string): boolean {
+  const extensionsDir = path.dirname(stalePath);
+  return (
+    path.basename(stalePath) === path.basename(bundledPath) &&
+    path.basename(extensionsDir) === "extensions" &&
+    ["dist", "dist-runtime"].includes(path.basename(path.dirname(extensionsDir))) &&
+    !fs.existsSync(stalePath)
+  );
+}
+
 /** Lists path install records that still point at stale compiled bundled plugin output. */
 export function listStaleLocalBundledPluginInstallRecords(params: {
   installRecords: Record<string, PluginInstallRecord>;
+  /** Configured plugins.load.paths; a deleted root they still select stays explicit. */
+  loadPaths?: readonly string[];
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
   bundled?: ReadonlyMap<string, BundledPluginSource>;
@@ -43,6 +59,9 @@ export function listStaleLocalBundledPluginInstallRecords(params: {
       env: params.env,
     });
   const stale: StaleLocalBundledPluginInstallRecord[] = [];
+  const selectedPaths = new Set(
+    (params.loadPaths ?? []).map((loadPath) => normalizePathForCompare(loadPath, params.env)),
+  );
 
   for (const [pluginId, record] of Object.entries(params.installRecords).toSorted(
     ([left], [right]) => left.localeCompare(right),
@@ -64,7 +83,10 @@ export function listStaleLocalBundledPluginInstallRecords(params: {
       continue;
     }
     if (
-      !isForeignBundledPluginRoot(stalePath, params.env) ||
+      !(
+        isForeignBundledPluginRoot(stalePath, params.env) ||
+        (!selectedPaths.has(stalePath) && isDeletedCompiledBundleRoot(stalePath, bundledPath))
+      ) ||
       isBundledPluginInsideDevSourceRoot({ rootDir: stalePath, env: params.env ?? process.env })
     ) {
       continue;

@@ -91,7 +91,7 @@ function createBundledNpmFixture(options: { version?: string; packageLock?: bool
   };
 }
 
-async function createStaleLocalFixture() {
+async function createStaleLocalFixture(options: { deleted?: boolean } = {}) {
   const stateDir = makeTempDir();
   const bundledDir = path.join(stateDir, "current", "dist", "extensions", "discord");
   const staleDir = path.join(stateDir, "old-checkout", "dist", "extensions", "discord");
@@ -110,6 +110,9 @@ async function createStaleLocalFixture() {
     }),
     { stateDir },
   );
+  if (options.deleted) {
+    fs.rmSync(path.join(stateDir, "old-checkout"), { recursive: true });
+  }
   return {
     stateDir,
     bundledDir,
@@ -697,11 +700,21 @@ describe("maybeRepairPluginRegistryState", () => {
     ]);
   });
 
-  it.each([false, true])(
-    "handles stale local bundled plugin install records with repair=%s",
-    async (shouldRepair) => {
-      const { stateDir, staleDir, bundledDir, params } = await createStaleLocalFixture();
-      await maybeRepairPluginRegistryState({ ...params, prompter: { shouldRepair } });
+  it.each([
+    { shouldRepair: false, deleted: false },
+    { shouldRepair: true, deleted: false },
+    { shouldRepair: false, deleted: true },
+    { shouldRepair: true, deleted: true },
+  ])(
+    "handles stale local bundled plugin install records with repair=$shouldRepair deleted=$deleted",
+    async ({ shouldRepair, deleted }) => {
+      const { stateDir, staleDir, bundledDir, params } = await createStaleLocalFixture({ deleted });
+      const result = await maybeRepairPluginRegistryState({
+        ...params,
+        prompter: { shouldRepair },
+      });
+
+      expect(result.config).toEqual(params.config);
 
       const notes = vi.mocked(note).mock.calls.join("\n");
       const persisted = await readRequiredPersistedInstalledPluginIndex(stateDir);
@@ -727,6 +740,22 @@ describe("maybeRepairPluginRegistryState", () => {
       }
     },
   );
+
+  it("keeps a deleted bundled install record that plugins.load.paths still selects", async () => {
+    const { stateDir, staleDir, params } = await createStaleLocalFixture({ deleted: true });
+    const config = { plugins: { ...params.config.plugins, load: { paths: [staleDir] } } };
+
+    const result = await maybeRepairPluginRegistryState({
+      ...params,
+      config,
+      prompter: { shouldRepair: true },
+    });
+
+    expect(result.config).toEqual(config);
+    const persisted = await readRequiredPersistedInstalledPluginIndex(stateDir);
+    expect(persisted.installRecords).toHaveProperty("discord");
+    expect(vi.mocked(note).mock.calls.join("\n")).not.toContain("stale local bundled");
+  });
 
   it("removes stale managed npm packages from the package lock during repair", async () => {
     const { stateDir, managed, params } = createBundledNpmFixture({ packageLock: true });
