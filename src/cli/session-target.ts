@@ -65,7 +65,7 @@ export async function callSessionTargetGateway<T>(params: {
 
 function candidateId(key: string): string {
   const uuid = key.match(/([0-9a-f]{8}-[0-9a-f-]{27})$/iu)?.[1]?.replaceAll("-", "");
-  return (uuid ?? key).slice(0, 16);
+  return (uuid ?? sanitizeTerminalText(key)).slice(0, 16);
 }
 
 function sessionsListHint(gatewayUrl: string | undefined): string {
