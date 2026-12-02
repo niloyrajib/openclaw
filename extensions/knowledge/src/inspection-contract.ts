@@ -1,5 +1,6 @@
 import { Type, type Static } from "typebox";
-import { text, Evidence, Envelope, Field, Definition } from "./model.js";
+import { STATEMENT_PREVIEW_CHARS } from "./limits.js";
+import { text, Evidence, Envelope, Field, Definition, StatementSource } from "./model.js";
 
 const optionalBool = () => Type.Optional(Type.Boolean());
 const offset = Type.Optional(Type.Integer({ minimum: 0 }));
@@ -35,11 +36,12 @@ export const Summary = Type.Object({
   sourceEvent: Type.Optional(Type.Boolean()),
 });
 // Bounded card data, projected from the same authorized scan as the list.
-// Evidence files and full metadata are deliberately loaded only on disclosure.
+// A card checks its cited passage only when authored-comment stripping could hide literal dialogue.
 export const ClaimCard = Type.Object(
   {
     hash: text(64),
     body: text(4000),
+    literalStatementBody: Type.Optional(Type.Literal(true)),
     truncated: Type.Boolean(),
     evidenceTotal: Type.Integer(),
     evidenceSourceTotal: Type.Optional(Type.Integer()),
@@ -165,6 +167,10 @@ export const RecordOutput = Type.Object(
         Summary,
         Type.Object({
           hash: text(64),
+          quotation: Type.Optional(StatementSource),
+          literalStatementBody: Type.Optional(Type.Literal(true)),
+          sourceText: Type.Optional(text(STATEMENT_PREVIEW_CHARS)),
+          sourceTextTruncated: Type.Optional(Type.Literal(true)),
           body: Type.Optional(text(65536)),
           raw: Type.Optional(text(65536)),
           metadata: Type.Optional(
@@ -232,6 +238,7 @@ export const RecordOutput = Type.Object(
         Type.Object({
           record: Summary,
           text: Type.Optional(text(4000)),
+          literalStatementBody: Type.Optional(Type.Literal(true)),
           attribution: Type.Optional(text(1000)),
           assertionOrigin: Type.Optional(text(30)),
           relation: text(30),

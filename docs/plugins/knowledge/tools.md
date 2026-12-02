@@ -160,6 +160,25 @@ most 16 KiB), and 1–20 `items`. Each item has `text`, a claim `kind`, an
 optional `subject`, an optional `about`, an `origin` of `source` (default) or
 `user_belief`, and optional dates. Agent inference is rejected.
 
+For a dialogue the user asks you to preserve, supply `turns` in place of
+`excerpt` and `items`. Copy each relevant `speaker` and verbatim `text`,
+including answers supplied by the assistant. Use `headline` for a short
+independently worded label, and `sourceDate` for the supplied conversation
+date. A turn marked `contextOnly` remains in the retained exchange without
+creating its own claim. The rendered exchange has the same 16 KiB limit.
+With a literal `excerpt`, only the selected `items` become claims. Their evidence
+retains the complete excerpt, prefixed with the supplied `sourceDate` when present.
+
+For ordered `turns`, repeating the same speaker passage, date, and attribution
+in the same excerpt returns the saved claim ID and keeps its headline. Adding
+surrounding turns changes the cited excerpt and can create a separate claim. Use `knowledge_lookup` with that ID to see the
+current title, or `knowledge_correct` to change it. The claim stores the labeled statement in a
+literal Markdown block, so a headline can omit a detail without losing it from
+search. Editing the body changes what search matches. The supplied conversation
+date identifies when someone spoke. Occurrence filters still refer to the date
+of the event described. In a record, `text` is the current claim and `sourceText` is the verified
+speaker passage. Request evidence to read beyond its preview.
+
 Retry an interrupted remember with the same request ID and identical input. If
 an identical retry reports a payload mismatch after an upgrade, inspect its
 mutation receipt and use `knowledge_resume` for the accepted request's original

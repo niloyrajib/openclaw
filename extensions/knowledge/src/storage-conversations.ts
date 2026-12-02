@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { Check } from "typebox/value";
 import type { VaultAccess } from "./access.js";
 import type { BatchInput } from "./ingestion-contract.js";
+import { REMEMBER_EXCERPT_MAX_BYTES } from "./limits.js";
 import { requestId as requestIdSchema, type Receipt } from "./mutation-contract.js";
 import {
   type ConversationPlan,
   ConversationPlanInput,
   FinishConversationInput,
-  REMEMBER_EXCERPT_MAX_BYTES,
 } from "./remember-contract.js";
 import { planRemember, claimPayload } from "./remember.js";
 import { exactLookup, withdrawnIds, eligible } from "./retrieval.js";

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { access, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { OpenClawPluginToolFactory } from "openclaw/plugin-sdk/plugin-entry";
 import { expect, it } from "vitest";
 import { HASH_PREFIX_CHARS, hashMatches } from "./hash-fence.js";
@@ -95,6 +97,164 @@ async function seeded() {
   });
   return { ...t, status, upload, evidence, person, project, meeting, claim, edge };
 }
+
+it("finds the assistant's original words independently of the authored claim", async () => {
+  const { f, tool, ui } = await registered();
+  const words = "The film screened in Tartu. <!-- [[@example]] -->";
+  const { items } = await tool("knowledge_remember", {
+    requestId: randomUUID(),
+    attribution: "film discussion",
+    sourceDate: "2025-05-01",
+    turns: [
+      { speaker: "user", text: "I attended the screening." },
+      { speaker: "assistant", text: words, headline: "Film screening location" },
+    ],
+  });
+  const id = items[1].id;
+  const source = { speaker: "assistant", saidAt: "2025-05-01" };
+  expect((await tool("knowledge_grep", { query: "Tartu" })).hits).toContainEqual(
+    expect.objectContaining({ id, quotation: source, snippet: expect.stringContaining(words) }),
+  );
+  // May 1 dates the dialogue, not the screening.
+  expect(
+    (await tool("knowledge_grep", { query: "Tartu", since: "2025-05-01", until: "2025-05-01" }))
+      .hits,
+  ).toHaveLength(0);
+  const plain = await tool("knowledge_remember", {
+    requestId: randomUUID(),
+    attribution: "film discussion",
+    excerpt: "Film screening location",
+    items: [{ kind: "fact", text: "Film screening location", infer_subject: false }],
+  });
+  expect(plain.items[0]).toMatchObject({ status: "inserted" });
+  expect((await tool("knowledge_record", { id: plain.items[0].id })).record).not.toHaveProperty(
+    "quotation",
+  );
+  const detail = await ui("record_detail", { id, includeEvidence: true });
+  expect(detail.evidence[0]).toMatchObject({ verified: true, excerpt: `assistant: ${words}` });
+  const { path: evidencePath, sha256, start_line, end_line } = detail.evidence[0];
+  await tool("knowledge_annotate", {
+    requestId: randomUUID(),
+    id,
+    expectedRevision: detail.record.revision,
+    expectedHash: detail.record.hash,
+    reason: "Link the statements from the film discussion",
+    annotations: {
+      continuity: [
+        {
+          id: plain.items[0].id,
+          relation: "reaffirms",
+          basis: "Same film discussion",
+          evidence: [{ path: evidencePath, sha256, start_line, end_line }],
+        },
+      ],
+    },
+  });
+  const timeline = await tool("knowledge_timeline", { timeField: "recorded_at" });
+  const linked = await tool("knowledge_record", { id: plain.items[0].id, includeEvidence: true });
+  expect
+    .soft(timeline.items.find((row: { id: string }) => row.id === id)?.summary)
+    .toContain(words);
+  expect(linked.relatedStatements.find((row: { id: string }) => row.id === id)?.text).toContain(
+    words,
+  );
+  const file = path.join(f.root, "private", detail.record.path);
+  const saved = await readFile(file, "utf8");
+  await writeFile(
+    file,
+    saved.slice(0, -detail.record.body.length) + "An editor says Braga. <!-- draft -->",
+  );
+  const read = await tool("knowledge_record", { id });
+  expect(read.record).toMatchObject({
+    text: "An editor says Braga.",
+    quotation: source,
+    sourceText: words,
+  });
+  const editedLinks = await tool("knowledge_record", {
+    id: plain.items[0].id,
+    includeEvidence: true,
+  });
+  expect(editedLinks.relatedStatements.find((row: { id: string }) => row.id === id)?.text).toBe(
+    "An editor says Braga.",
+  );
+  const edited = await tool("knowledge_records", { kind: "claim", query: "Braga" });
+  expect(edited.records.find((row: { id: string }) => row.id === id)?.text).toBe(
+    "An editor says Braga.",
+  );
+  expect((await tool("knowledge_grep", { query: "Braga" })).hits[0]).not.toHaveProperty(
+    "quotation",
+  );
+  expect((await tool("knowledge_grep", { query: "Tartu" })).hits).toHaveLength(0);
+});
+
+it("keeps speaker boundaries and an explicitly dated transcript's authored claims", async () => {
+  const { tool } = await registered();
+  const save = (source: Record<string, unknown>) =>
+    tool("knowledge_remember", {
+      attribution: "festival meeting",
+      requestId: randomUUID(),
+      ...source,
+    });
+  const input = { sourceDate: "2025-05-01" };
+  const first = await save({ ...input, turns: [{ speaker: "Host: Assistant", text: "Tartu." }] });
+  const second = await save({ ...input, turns: [{ speaker: "Host", text: "Assistant: Tartu." }] });
+  expect(second.items[0].id).not.toBe(first.items[0].id);
+  expect((await tool("knowledge_record", { id: second.items[0].id })).record).toMatchObject({
+    quotation: { speaker: "Host" },
+    sourceText: "Assistant: Tartu.",
+  });
+  const duplicate = await save({
+    ...input,
+    turns: [{ speaker: "Host: Assistant", text: "Tartu.", headline: "Festival venue" }],
+  });
+  expect(duplicate.items[0]).toMatchObject({ status: "duplicate", id: first.items[0].id });
+  expect.soft(duplicate.message ?? "").toContain("previously saved headlines");
+  expect((await tool("knowledge_grep", { query: "Festival venue" })).hits).toHaveLength(0);
+
+  const excerpt = "user: Was the screening in Braga?\nassistant: No, it was in Tartu.";
+  const transcript = await save({
+    ...input,
+    excerpt,
+    items: [{ kind: "fact", text: "The screening was in Tartu." }],
+  });
+  expect.soft(transcript.items).toHaveLength(1);
+  const read = await tool("knowledge_record", {
+    id: transcript.items[0].id,
+    includeEvidence: true,
+  });
+  expect(read.record).not.toHaveProperty("quotation");
+  expect(read.evidence[0].excerpt).toBe("Source date: 2025-05-01\n" + excerpt);
+  expect.soft((await tool("knowledge_grep", { query: "Braga" })).hits).toHaveLength(0);
+});
+
+it("retains a searchable headline and the full literal record, and rejects an oversized body before upload", async () => {
+  const { f, tool } = await registered();
+  const speaker = "A".repeat(200);
+  const words = "The weather was quiet. ".repeat(12) + "<!-- the actual place was Tartu -->";
+  const save = (requestId: string, text: string) =>
+    tool("knowledge_remember", {
+      requestId,
+      attribution: "travel conversation",
+      turns: [{ speaker, text, headline: "Saffron journal" }],
+    });
+  const {
+    items: [saved],
+  } = await save(randomUUID(), words);
+  expect((await tool("knowledge_grep", { query: "Saffron journal" })).hits[0].id).toBe(saved.id);
+  const { record } = await tool("knowledge_record", { id: saved.id });
+  expect(record.quotation.speaker).toBe(speaker);
+  expect(record.text).toContain("<!-- the actual place was Tartu -->");
+  const { records } = await tool("knowledge_records", { kind: "claim", query: "Saffron journal" });
+  expect(records.find((row: { id: string }) => row.id === saved.id)?.text).toContain(
+    "<!-- the actual place was Tartu -->",
+  );
+  expect(record.sourceTextTruncated).toBe(true);
+  const rejected = randomUUID();
+  await expect(save(rejected, "x\n".repeat(8070))).rejects.toThrow(/claim body limit/);
+  await expect(
+    access(path.join(f.root, "private", "artifacts", rejected, "excerpt.txt")),
+  ).rejects.toMatchObject({ code: "ENOENT" });
+});
 
 const prefix = (hash: string) => hash.slice(0, HASH_PREFIX_CHARS);
 

@@ -1,10 +1,41 @@
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
-import type { Envelope, Evidence, LoadedRecord } from "./model.js";
+import {
+  statementBody,
+  statementLabel,
+  statementWords,
+  type Envelope,
+  type Evidence,
+  type LoadedRecord,
+  type PublishedStatement,
+} from "./model.js";
 import type { ClaimInput } from "./mutation-contract.js";
 import type { RememberInput, RememberItem, RememberResult } from "./remember-contract.js";
 import { exactLookup } from "./retrieval.js";
+import { digest } from "./scan-primitives.js";
+import {
+  publishedStatement,
+  statementCitation,
+  statementPassageKey,
+} from "./source-descriptors.js";
 import { inferSubject, resolveHint } from "./subject-infer.js";
 import type { SampleVault } from "./vault.js";
+
+export function publicationSource(
+  item: RememberItem,
+  hash: string,
+  attribution: string,
+): PublishedStatement | undefined {
+  const source = item.statement;
+  if (!source) {
+    return undefined;
+  }
+  return {
+    format: "knowledge-statement-v1",
+    speaker: source.speaker,
+    ...(source.saidAt ? { saidAt: source.saidAt } : {}),
+    passageKey: statementPassageKey(hash, attribution, source.startLine, source.endLine),
+  };
+}
 
 type Snapshot = Awaited<ReturnType<SampleVault["scan"]>>;
 type Resolution = Pick<RememberResult, "subject" | "subjectId" | "candidates">;
@@ -81,10 +112,12 @@ function resolveSubject(data: Snapshot, item: RememberItem, withdrawn: Set<strin
 export function planRemember(
   data: Snapshot,
   active: LoadedRecord[],
-  input: Pick<RememberInput, "items">,
+  input: Pick<RememberInput, "items"> & Partial<Pick<RememberInput, "attribution" | "excerpt">>,
   withdrawn: Set<string>,
 ): PlannedItem[] {
   const claims = active.filter((r) => r.kind === "claim" && r.lifecycle === "active");
+  const hash =
+    input.excerpt && input.items.some((item) => item.statement) ? digest(input.excerpt) : undefined;
   const planned: PlannedItem[] = [];
   const keys: string[] = [];
   for (const item of input.items) {
@@ -93,15 +126,29 @@ export function planRemember(
     const text = normalize(item.text);
     const assertion = assertionKey({ ...item, assertion_origin: item.origin ?? "source" });
     // Both saved and within-call duplicates must describe the same assertion.
-    const existing = claims.find(
-      (r) =>
+    const source =
+      hash && input.attribution ? publicationSource(item, hash, input.attribution) : undefined;
+    const existing = claims.find((r) => {
+      const saved = publishedStatement(r.metadata.source_quotation);
+      if (saved || source) {
+        return Boolean(
+          saved &&
+          source &&
+          statementCitation(r.metadata, source.passageKey) &&
+          saved.speaker === source.speaker &&
+          saved.saidAt === source.saidAt &&
+          saved.passageKey === source.passageKey,
+        );
+      }
+      return (
         r.metadata.claim_kind === item.kind &&
         normalize(r.body) === text &&
         sameSet(r.metadata.entities ?? [], entities) &&
-        assertionKey(r.metadata) === assertion,
-    );
+        assertionKey(r.metadata) === assertion
+      );
+    });
     // Exact repeat inside this call collapses to its first occurrence.
-    const key = `${item.kind}\0${text}\0${entities.join(",")}\0${assertion}`,
+    const key = source?.passageKey ?? `${item.kind}\0${text}\0${entities.join(",")}\0${assertion}`,
       earlier = keys.indexOf(key);
     keys.push(key);
     planned.push({
@@ -130,14 +177,34 @@ export function claimPayload(
   plan: PlannedItem,
   evidence: Evidence,
   attribution: string,
+  excerpt?: string,
 ): ClaimPayload {
+  const source = item.statement;
+  let body = item.text;
+  if (source) {
+    const passage = excerpt
+      ?.split("\n")
+      .slice(source.startLine - 1, source.endLine)
+      .join("\n");
+    const words = passage && statementWords(source.speaker, passage);
+    if (!words) {
+      throw new Error("The selected turn does not match its retained speaker passage.");
+    }
+    body = statementBody(source, words);
+  }
+  const headline = title(item.text);
+  const labeled = source ? `${statementLabel(source)}: ${headline}` : headline;
   return {
-    title: title(item.text),
-    body: item.text,
+    title: labeled.length <= 200 ? labeled : headline,
+    body,
     claim_kind: item.kind,
     assertion_origin: item.origin ?? "source",
     attribution,
-    evidence: [evidence],
+    evidence: [
+      item.statement
+        ? { ...evidence, start_line: item.statement.startLine, end_line: item.statement.endLine }
+        : evidence,
+    ],
     ...(plan.subjectId ? { entities: [plan.subjectId] } : {}),
     ...(item.about ? { subject_hint: item.about.trim() } : {}),
     ...(item.occurred_at ? { occurred_at: item.occurred_at } : {}),

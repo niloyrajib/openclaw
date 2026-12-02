@@ -1,9 +1,9 @@
 import { Type, type Static } from "typebox";
-import { text, id, Envelope } from "./model.js";
+import { BODY_INPUT_MAX_CHARS, REMEMBER_EXCERPT_MAX_BYTES } from "./limits.js";
+import { text, id, Envelope, speakerLabel, statementBody, StatementSource } from "./model.js";
 import { requestId, Receipt } from "./mutation-contract.js";
+import { validSourceDate } from "./temporal.js";
 
-/** Largest conversation excerpt one remember call retains; one attachment chunk. */
-export const REMEMBER_EXCERPT_MAX_BYTES = 16 * 1024;
 /** Most claims one remember call may save. */
 const REMEMBER_ITEMS_MAX = 20;
 
@@ -51,7 +51,23 @@ export const RememberItem = Type.Object(
   },
   { additionalProperties: false },
 );
-export type RememberItem = Static<typeof RememberItem>;
+const SourcedItem = Type.Object(
+  {
+    ...RememberItem.properties,
+    statement: Type.Optional(
+      Type.Object(
+        {
+          ...StatementSource.properties,
+          startLine: Type.Integer({ minimum: 1 }),
+          endLine: Type.Integer({ minimum: 1 }),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type RememberItem = Static<typeof SourcedItem>;
 
 export const RememberInput = Type.Object(
   {
@@ -75,11 +91,112 @@ export const RememberInput = Type.Object(
       description:
         "The actual conversation text supporting these claims, retained as their evidence. An excerpt, not a transcript; never paraphrase or invent.",
     }),
-    items: Type.Array(RememberItem, { minItems: 1, maxItems: REMEMBER_ITEMS_MAX }),
+    items: Type.Array(SourcedItem, { minItems: 1, maxItems: REMEMBER_ITEMS_MAX }),
   },
   { additionalProperties: false },
 );
 export type RememberInput = Static<typeof RememberInput>;
+
+/** A dialogue and its literal-excerpt alternative must both survive tool-schema projection. */
+export const RememberToolInput = Type.Object(
+  {
+    ...Type.Pick(RememberInput, ["requestId", "expectedVaultId", "attribution"]).properties,
+    excerpt: Type.Optional(RememberInput.properties.excerpt),
+    items: Type.Optional(Type.Array(RememberItem, { minItems: 1, maxItems: REMEMBER_ITEMS_MAX })),
+    sourceDate: Type.Optional(
+      Type.String({ description: "Date or timestamp supplied for this source." }),
+    ),
+    turns: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            speaker: StatementSource.properties.speaker,
+            text: Type.String({
+              minLength: 1,
+              maxLength: REMEMBER_EXCERPT_MAX_BYTES,
+              pattern: "\\S",
+            }),
+            headline: Type.Optional(
+              Type.String({
+                minLength: 1,
+                maxLength: 200,
+                pattern: "\\S",
+                description: "An independently worded factual label for retrieval.",
+              }),
+            ),
+            contextOnly: Type.Optional(
+              Type.Boolean({
+                description: "Retain in the source without publishing a claim for this turn.",
+              }),
+            ),
+          },
+          { additionalProperties: false },
+        ),
+        {
+          minItems: 1,
+          maxItems: REMEMBER_ITEMS_MAX,
+          description:
+            "For a supplied dialogue, copy the relevant turns in order, including the assistant’s answer. Use instead of excerpt and items.",
+        },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type RememberToolInput = Static<typeof RememberToolInput>;
+
+export function resolveRememberInput(input: RememberToolInput): RememberInput {
+  const { turns, items, excerpt, sourceDate, ...request } = input;
+  if (sourceDate !== undefined && !validSourceDate(sourceDate)) {
+    throw new Error("Use a real calendar date or timestamp for sourceDate.");
+  }
+  if (!turns) {
+    if (!excerpt || !items?.length) {
+      throw new Error("Supply a literal excerpt with selected items, or ordered dialogue turns.");
+    }
+    // Only the selected items are claims. Questions and other context stay in their evidence.
+    return {
+      ...request,
+      excerpt: sourceDate ? `Source date: ${sourceDate}\n${excerpt}` : excerpt,
+      items,
+    };
+  }
+  if (excerpt !== undefined || items !== undefined) {
+    throw new Error("Supply either ordered turns or an excerpt with selected items.");
+  }
+  const lines: string[] = sourceDate ? [`Source date: ${sourceDate}`] : [];
+  const claims: RememberItem[] = [];
+  for (const turn of turns) {
+    const startLine = lines.length + 1;
+    const words = turn.text.replace(/\r\n?/gu, "\n");
+    lines.push(...`${speakerLabel(turn.speaker)}: ${words}`.split("\n"));
+    if (!turn.contextOnly) {
+      const speaker = { speaker: turn.speaker, ...(sourceDate ? { saidAt: sourceDate } : {}) };
+      if (statementBody(speaker, words).length > BODY_INPUT_MAX_CHARS) {
+        throw new Error(
+          "The formatted statement exceeds the claim body limit. Split this turn into shorter passages.",
+        );
+      }
+      claims.push({
+        kind: "fact",
+        text: turn.headline ?? `Conversation statement, source line ${startLine}`,
+        infer_subject: false,
+        statement: {
+          ...speaker,
+          startLine,
+          endLine: lines.length,
+        },
+      });
+    }
+  }
+  const evidence = lines.join("\n");
+  if (!claims.length || Buffer.byteLength(evidence) > REMEMBER_EXCERPT_MAX_BYTES) {
+    throw new Error(
+      "A dialogue needs at least one statement and at most 16 KiB including speaker labels and the source date.",
+    );
+  }
+  return { ...request, excerpt: evidence, items: claims };
+}
 
 export const ConversationPlanInput = Type.Object(
   {

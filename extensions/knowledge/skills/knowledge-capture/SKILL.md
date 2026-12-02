@@ -24,6 +24,12 @@ when you know it, the subject's exact page title or alias. An omitted subject is
 inferred when the text names exactly one entity page. It resolves subjects,
 reports exact repeats and never creates pages. Its published receipt is the save.
 
+When the user asks to preserve a supplied dialogue, use `turns` instead of
+`excerpt` and `items`. Keep the relevant speakers’ words, including the
+assistant’s answer, and pass the supplied conversation date as `sourceDate`.
+Keep credentials and anything marked “don’t save” out of the source itself.
+[The assistant-only location case](https://github.com/openclaw/openclaw/pull/208209) shows why preserving only the user’s turns can lose the answer.
+
 ### Outcomes, not progress
 
 Save what the user will still want known after the task ends. Prefer what the

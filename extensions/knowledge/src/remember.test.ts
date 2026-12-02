@@ -303,6 +303,14 @@ it("remember rejects agent inference, oversized excerpts and missing request IDs
     retried = await f.service.remember(input, flush);
   expect(saved.items[0]!.status).toBe("inserted");
   expect(retried.items).toStrictEqual(saved.items);
+  const turn = (city: string) =>
+    f.service.remember(
+      { attribution: "flush", turns: [{ speaker: "assistant", text: city }] },
+      flush,
+    );
+  const first = await turn("Tartu");
+  expect((await turn("Braga")).items[0]!.id).not.toBe(first.items[0]!.id);
+  expect((await turn("Tartu")).items).toEqual(first.items);
 });
 
 it("named and omitted subjects never guess competing names or create pages", async () => {

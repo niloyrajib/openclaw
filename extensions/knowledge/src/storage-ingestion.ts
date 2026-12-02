@@ -5,6 +5,8 @@ import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { Check } from "typebox/value";
 import type { VaultAccess } from "./access.js";
 import { BatchInput, batchInputErrors } from "./ingestion-contract.js";
+import { REMEMBER_EXCERPT_MAX_BYTES } from "./limits.js";
+import type { PublishedStatement } from "./model.js";
 import { SavePage, ClaimInput, RelationshipInput, type Receipt } from "./mutation-contract.js";
 import { PublicationFiles } from "./publication-files.js";
 import {
@@ -14,12 +16,8 @@ import {
   type RelinkOutput,
 } from "./relink-contract.js";
 import { planRelink, relinkRequestId, unlinkedClaims } from "./relink.js";
-import {
-  RememberInput,
-  REMEMBER_EXCERPT_MAX_BYTES,
-  type RememberOutput,
-} from "./remember-contract.js";
-import { planRemember, claimPayload } from "./remember.js";
+import { RememberInput, type RememberOutput } from "./remember-contract.js";
+import { planRemember, claimPayload, publicationSource } from "./remember.js";
 import { withdrawnIds, eligible } from "./retrieval.js";
 import { StorageLifecycle } from "./storage-lifecycle.js";
 import { canonical, scopeKey, type Plan, type Prepared } from "./storage-types.js";
@@ -39,6 +37,7 @@ export class StorageIngestion extends StorageLifecycle {
     actor: string,
     intentOverride?: string,
     conversationWindow?: Plan["conversationWindow"],
+    statements?: ReadonlyMap<string, PublishedStatement>,
   ): Promise<Receipt> {
     if (!Check(BatchInput, input)) {
       throw new Error(`Invalid batch input: ${batchInputErrors(input).slice(0, 5).join("; ")}`);
@@ -129,7 +128,7 @@ export class StorageIngestion extends StorageLifecycle {
           }
         }
         // Explicit template token, opt-in in authored body only; never rewrite retained evidence.
-        if (typeof value.body === "string") {
+        if (typeof value.body === "string" && !statements?.has(item.key)) {
           value.body = value.body.replace(
             /\[\[@([a-z][a-z0-9_-]{0,39})(\|[^\]\n]+)?\]\]/g,
             // SAFETY: batch references resolve to record IDs, which are strings.
@@ -160,6 +159,7 @@ export class StorageIngestion extends StorageLifecycle {
         parts.push(
           await this.prepare(vault, write, item.kind, access, actor, undefined, undefined, {
             id: keys.get(item.key)!,
+            statement: statements?.get(item.key),
             data,
             snapshot,
             occupied: (candidate) => parts.some((part) => part.record.path === candidate),
@@ -292,6 +292,7 @@ export class StorageIngestion extends StorageLifecycle {
                       end_line: input.excerpt.split(/\r?\n/).length,
                     },
                     input.attribution,
+                    input.excerpt,
                   ),
                 },
               ]
@@ -403,12 +404,29 @@ export class StorageIngestion extends StorageLifecycle {
           items: inserts.map((n) => ({
             key: `i${n}`,
             kind: "claim" as const,
-            input: claimPayload(input.items[n]!, plan[n]!, evidence, input.attribution),
+            input: claimPayload(
+              input.items[n]!,
+              plan[n]!,
+              evidence,
+              input.attribution,
+              input.excerpt,
+            ),
           })),
         },
         access,
         actor,
         intent,
+        undefined,
+        new Map(
+          inserts.flatMap((n) => {
+            const statement = publicationSource(
+              input.items[n]!,
+              evidence.sha256,
+              input.attribution,
+            );
+            return statement ? [[`i${n}`, statement] as const] : [];
+          }),
+        ),
       );
     }
     const inserted = new Map((receipt?.items ?? []).map((i) => [Number(i.key.slice(1)), i.id]));
@@ -428,10 +446,13 @@ export class StorageIngestion extends StorageLifecycle {
         (i) => i.subject === "ambiguous" || i.subject === "missing",
       ).length,
       inferred = items.filter((i) => i.subject === "inferred").length;
+    const duplicateDialogue = items.some(
+      (item, n) => item.status === "duplicate" && input.items[n]!.statement,
+    );
     return {
       items,
       receipt,
-      message: `${items.filter((i) => i.status === "inserted").length} saved, ${items.filter((i) => i.status === "duplicate").length} already saved${inferred ? `, ${inferred} linked by inference from the text` : ""}${unlinked ? `, ${unlinked} unlinked because the subject did not match exactly one page` : ""}. A published receipt is a completed save.`,
+      message: `${items.filter((i) => i.status === "inserted").length} saved, ${items.filter((i) => i.status === "duplicate").length} already saved${inferred ? `, ${inferred} linked by inference from the text` : ""}${unlinked ? `, ${unlinked} unlinked because the subject did not match exactly one page` : ""}. A published receipt is a completed save.${duplicateDialogue ? " Duplicate dialogue statements keep their previously saved headlines." : ""}`,
     };
   }
   /** Partitions present in this store: private and each conversation directory. */

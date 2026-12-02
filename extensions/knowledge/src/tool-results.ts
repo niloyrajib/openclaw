@@ -8,7 +8,7 @@ import { hashPrefix } from "./hash-fence.js";
 import type { SourceCheckOutput, VerifyOutput } from "./ingestion-contract.js";
 import type { OntologyOutput, RecordOutput } from "./inspection-contract.js";
 import type { Receipt } from "./mutation-contract.js";
-import type { RememberOutput } from "./remember-contract.js";
+import type { RememberOutput, RememberToolInput } from "./remember-contract.js";
 import type { FullHit, LookupOutput, SearchOutput } from "./retrieval-contract.js";
 import type { StoreState } from "./stores-contract.js";
 import { splitsPair } from "./text-window.js";
@@ -149,6 +149,13 @@ function leanRecord(
         ? { assertionOrigin: r.assertionOrigin }
         : {}),
       ...(m.subject_hint ? { subjectHint: m.subject_hint } : {}),
+      ...(r.quotation
+        ? {
+            quotation: r.quotation,
+            sourceText: r.sourceText,
+            ...(r.sourceTextTruncated ? { sourceTextTruncated: true as const } : {}),
+          }
+        : {}),
       ...(m.superseded_by ? { supersededBy: m.superseded_by } : {}),
       ...(r.body === undefined
         ? {}
@@ -194,7 +201,7 @@ function leanRecord(
               relation: s.relation,
               incoming: s.incoming,
               basis: s.basis,
-              ...(s.text ? { text: stripComments(s.text) } : {}),
+              ...(s.text ? { text: s.literalStatementBody ? s.text : stripComments(s.text) } : {}),
               ...(s.source ? { source: ref(s.source) } : {}),
               ...(s.assertionOrigin && s.assertionOrigin !== "source"
                 ? { assertionOrigin: s.assertionOrigin }
@@ -270,7 +277,11 @@ function boundLeanRecord(
 // Comments are stripped only from complete claim text; a window shows the text as
 // stored, so offsets continue over it exactly.
 const claimText = (output: RecordOutput, text: string) =>
-  output.content.offset === 0 && output.content.nextOffset === null ? stripComments(text) : text;
+  output.content.offset === 0 &&
+  output.content.nextOffset === null &&
+  !output.record?.literalStatementBody
+    ? stripComments(text)
+    : text;
 
 // knowledge_grep / knowledge_lookup
 function snippet(hit: FullHit) {
@@ -281,7 +292,8 @@ function snippet(hit: FullHit) {
   if (splitsPair(value, to)) {
     to--;
   }
-  return stripComments(value.slice(from, to));
+  const excerpt = value.slice(from, to);
+  return hit.quotation ? excerpt : stripComments(excerpt);
 }
 
 function leanHit(hit: FullHit, withSnippet: boolean): LeanHit {
@@ -296,6 +308,7 @@ function leanHit(hit: FullHit, withSnippet: boolean): LeanHit {
     hash: hashPrefix(hit.citation.hash),
     ...inactive(r.lifecycle),
     ...(withSnippet ? { snippet: snippet(hit) } : {}),
+    ...(withSnippet && hit.quotation ? { quotation: hit.quotation } : {}),
     ...(hit.via ? { via: { id: hit.via.id, revision: hit.via.revision } } : {}),
   };
 }
@@ -330,7 +343,7 @@ const temporalRow = (r: Item["record"]): PageRowValue =>
 
 function leanItem(item: Item): Static<typeof LeanChronicleItem> {
   const r = item.record,
-    summary = stripComments(item.summary);
+    summary = item.literalStatementBody ? item.summary : stripComments(item.summary);
   return {
     date: item.date.slice(0, 10),
     id: r.id,
@@ -494,7 +507,13 @@ function leanReceipt(r: Receipt, keepRequestId = false): LeanReceipt {
   };
 }
 
-const leanRemember = (o: RememberOutput): Static<typeof LeanRememberOutput> => ({
+const leanRemember = (
+  o: RememberOutput,
+  input: RememberToolInput,
+): Static<typeof LeanRememberOutput> => ({
+  ...(input.turns && o.items.some((item) => item.status === "duplicate")
+    ? { message: o.message }
+    : {}),
   items: o.items,
   receipt: o.receipt ? leanReceipt(o.receipt) : null,
 });

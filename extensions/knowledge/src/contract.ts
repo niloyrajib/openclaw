@@ -65,7 +65,7 @@ import { HUB_PAGE_BUDGET_CHARS, PAGE_BUDGET_CHARS } from "./page-budget.js";
 import { QueryFreshness } from "./query-freshness.js";
 import { RecentInput, RecentOutput } from "./recent.js";
 import { RelinkInput, RelinkOutput } from "./relink-contract.js";
-import { conversationTools, RememberInput, RememberOutput } from "./remember-contract.js";
+import { conversationTools, RememberToolInput, RememberOutput } from "./remember-contract.js";
 import { SearchInput, SearchOutput, LookupInput, LookupOutput } from "./retrieval-contract.js";
 import { SessionActivityInput, SessionActivityOutput } from "./session-activity.js";
 import {
@@ -356,8 +356,8 @@ export const contract = defineFeatureContract({
     remember: {
       kind: "action",
       description:
-        "Cheapest durable save: 1–20 claims (decision, preference, commitment, fact, event, belief) in one call, no search or readback needed. Give short attribution and the supporting conversation excerpt; it is retained as their evidence. Optional subject (exact page ID, title or alias) links each claim to a uniquely matching page; otherwise it is saved unlinked and reported. Never creates pages. Exact repeats return duplicate with the saved claim. One claim per item; never agent inference. Save outcomes, not progress toward them, and prefer the user's words over your observations. Commitments are not scheduled. Use knowledge-capture to revise page prose.",
-      input: RememberInput,
+        "Save 1–20 claims with attribution. For a supplied dialogue, give ordered turns with each speaker's exact words, including answers, and its sourceDate. Otherwise supply excerpt and items. An exact subject ID, title or alias links a unique page; other claims stay unlinked. Repeats return the saved claim. Save outcomes, preferences and commitments. Skip progress and guesses. Recording a commitment does not schedule it.",
+      input: RememberToolInput,
       output: Type.Union([LeanRememberOutput, RememberOutput]),
       tool: { name: "knowledge_remember", label: "Remember knowledge" },
     },

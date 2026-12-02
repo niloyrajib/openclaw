@@ -107,7 +107,7 @@ export function summaryRow(s: Static<typeof CardSummary>, supersededBy?: string)
       ...prefix(card?.hash ?? s.hash),
       claimKind: card?.claimKind ?? s.type,
       ...(date ? { date } : {}),
-      text: stripComments(card?.body ?? s.title),
+      text: card?.literalStatementBody ? card.body : stripComments(card?.body ?? s.title),
       // A card holds the first 4,000 characters; knowledge_record reads the rest.
       ...(card?.truncated ? { truncated: true as const } : {}),
       ...(card?.about?.length ? { about: card.about.map((a) => a.title) } : {}),

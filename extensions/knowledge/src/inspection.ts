@@ -6,7 +6,7 @@ import type {
   OntologyInput,
   OntologyOutput,
 } from "./inspection-contract.js";
-import { RECORD_RESPONSE_MAX_BYTES } from "./limits.js";
+import { RECORD_RESPONSE_MAX_BYTES, STATEMENT_PREVIEW_CHARS } from "./limits.js";
 import type { Envelope, LoadedRecord } from "./model.js";
 import { eligible } from "./retrieval.js";
 import { splitsPair, textWindow } from "./text-window.js";
@@ -203,7 +203,12 @@ export async function inspectRecord(vault: SampleVault, input: RecordInput): Pro
   const view = input.view ?? "content",
     offset = input.offset ?? 0,
     maxChars = input.maxChars ?? 12000;
-  const detail = await vault.detail(input.id, input.evidenceOffset ?? 0, input.evidenceLimit ?? 20),
+  const detail = await vault.detail(
+      input.id,
+      input.evidenceOffset ?? 0,
+      input.evidenceLimit ?? 20,
+      input.includeEvidence === true,
+    ),
     r = detail.record;
   const result: RecordOutput = {
     view,
@@ -217,7 +222,7 @@ export async function inspectRecord(vault: SampleVault, input: RecordInput): Pro
   if (input.includeEvidence) {
     result.relatedStatements = detail.relatedStatements ?? [];
   }
-  const { body, raw, metadata: serialized, ...base } = r,
+  const { body, raw, metadata: serialized, statement, ...base } = r,
     metadata: Envelope = JSON.parse(serialized);
   const value = view === "content" ? body : view === "raw" ? raw : "";
   if (splitsPair(value, offset)) {
@@ -235,6 +240,16 @@ export async function inspectRecord(vault: SampleVault, input: RecordInput): Pro
     source = refs.find((ref) => ref.id === current(metadata.source_page));
   result.record = {
     ...withoutConfidenceEvidence(base),
+    ...(statement && view === "content" && !offset
+      ? {
+          quotation: statement.quotation,
+          ...(statement.matchesBody ? { literalStatementBody: true as const } : {}),
+          sourceText: truncateUtf16Safe(statement.words, STATEMENT_PREVIEW_CHARS),
+          ...(statement.words.length > STATEMENT_PREVIEW_CHARS
+            ? { sourceTextTruncated: true as const }
+            : {}),
+        }
+      : {}),
     about: refs.filter((ref) => metadata.entities?.some((e) => current(e) === ref.id)).slice(0, 2),
     ...(view === "content" ? { body: chunk } : view === "raw" ? { raw: chunk } : {}),
     ...(metadata.attribution ? { attribution: metadata.attribution } : {}),

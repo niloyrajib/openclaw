@@ -107,6 +107,7 @@ const ChronicleItem = Type.Object({
   dateField: TimeField,
   precision: Type.Union([Type.Literal("day"), Type.Literal("instant")]),
   summary: text(1000),
+  literalStatementBody: Type.Optional(Type.Literal(true)),
   entities: Type.Array(text(96), { maxItems: 100 }),
   sourcePage: Type.Optional(text(96)),
   evidenceCount: Type.Integer(),

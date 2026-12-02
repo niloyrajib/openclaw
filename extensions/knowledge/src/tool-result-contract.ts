@@ -1,7 +1,8 @@
 import { Type, type Static } from "typebox";
 import { ConnectionsInput, DirectedRow } from "./connections-contract.js";
 import { RecordInput, RecordOutput } from "./inspection-contract.js";
-import { Definition, Field, text } from "./model.js";
+import { STATEMENT_PREVIEW_CHARS } from "./limits.js";
+import { Definition, Field, StatementSource, text } from "./model.js";
 import { Receipt } from "./mutation-contract.js";
 import { PageBudget } from "./page-budget.js";
 import { RememberResult } from "./remember-contract.js";
@@ -82,6 +83,9 @@ const LeanRecordFields = Type.Object(
     ),
     assertionOrigin: Type.Optional(text(30)),
     subjectHint: Type.Optional(text(200)),
+    quotation: Type.Optional(StatementSource),
+    sourceText: Type.Optional(text(STATEMENT_PREVIEW_CHARS)),
+    sourceTextTruncated: Type.Optional(Type.Literal(true)),
     supersededBy: Type.Optional(text(96)),
     text: Type.Optional(text(65536)),
     body: Type.Optional(text(65536)),
@@ -165,6 +169,7 @@ export const LeanHit = Type.Object(
     hash: text(64),
     lifecycle: Type.Optional(text(20)),
     snippet: Type.Optional(text(COMPACT_SNIPPET_CHARS)),
+    quotation: Type.Optional(StatementSource),
     via: Type.Optional(Via),
   },
   { additionalProperties: false },
@@ -386,6 +391,7 @@ export type LeanReceipt = Static<typeof LeanReceipt>;
 
 export const LeanRememberOutput = Type.Object(
   {
+    message: Type.Optional(text(500)),
     items: Type.Array(RememberResult, { maxItems: 20 }),
     receipt: Type.Union([LeanReceipt, Type.Null()]),
   },

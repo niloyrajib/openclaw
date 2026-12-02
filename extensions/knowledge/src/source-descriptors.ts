@@ -1,7 +1,58 @@
 import { createHash } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { Evidence } from "./model.js";
+import { Evidence, PublishedStatement, type Envelope } from "./model.js";
+import { validSourceDate } from "./temporal.js";
+
+export function publishedStatement(value: unknown): PublishedStatement | undefined {
+  return value !== undefined &&
+    Check(PublishedStatement, value) &&
+    (!value.saidAt || validSourceDate(value.saidAt))
+    ? value
+    : undefined;
+}
+
+/** A line range in the same bytes and attribution identifies the passage across uploads. */
+export function statementPassageKey(
+  sha256: string,
+  attribution: string,
+  startLine: number | undefined,
+  endLine: number | undefined,
+): string {
+  return hash(JSON.stringify([sha256, attribution, startLine, endLine]));
+}
+
+/** The statement refers to one retained passage even when other evidence is added. */
+export function statementCitation(
+  metadata: Pick<Envelope, "attribution" | "evidence">,
+  key: string,
+) {
+  return metadata.evidence?.find(
+    (e) =>
+      statementPassageKey(
+        e.sha256,
+        e.attribution ?? metadata.attribution ?? "",
+        e.start_line,
+        e.end_line,
+      ) === key,
+  );
+}
+/** A replacement retains the source attribution only while it still cites the same passage. */
+export function statementMetadata(
+  captured: PublishedStatement | undefined,
+  original: Envelope | undefined,
+  replacement: { attribution: string; evidence: Evidence[] },
+): Pick<Envelope, "source_quotation"> {
+  if (captured) {
+    return { source_quotation: captured };
+  }
+  const source = original && publishedStatement(original.source_quotation);
+  return source &&
+    replacement.attribution === original.attribution &&
+    statementCitation(replacement, source.passageKey)
+    ? { source_quotation: source }
+    : {};
+}
 
 /** Immutable, portable description of one retained source and its origin. */
 export const SourceDescriptor = Type.Object(

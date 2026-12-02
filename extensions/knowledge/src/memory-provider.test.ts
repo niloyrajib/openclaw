@@ -52,6 +52,29 @@ it("shared search/get/health roundtrip uses native publication, provenance and r
   expect((await f.service.record_detail({ id: saved.id }, f.tool)).record!.id).toBe(saved.id);
 });
 
+it("reads the speaker and original words from a dialogue search citation", async () => {
+  const f = await memoryFixture(tempDirs);
+  await f.service.remember(
+    {
+      requestId: randomUUID(),
+      attribution: "film discussion",
+      sourceDate: "2025-05-01",
+      turns: [
+        { speaker: "assistant", text: "The screening was in Tartu.", headline: "Screening venue" },
+      ],
+    },
+    f.tool,
+  );
+  const { provider } = await f.open();
+  const {
+    hits: [hit],
+  } = await provider.search({ query: "Tartu" });
+  const cited = await provider.get({ reference: hit.citations[0].reference });
+  expect(hit.excerpt).toContain("assistant (2025-05-01)");
+  expect(cited.text).toContain("assistant (2025-05-01): The screening was in Tartu.");
+  await provider.close();
+});
+
 it("ungranted conversation audiences never acquire private scope", async () => {
   const f = await memoryFixture(tempDirs);
   await f.save("Private sentinel");

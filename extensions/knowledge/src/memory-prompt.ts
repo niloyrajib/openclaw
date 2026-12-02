@@ -26,6 +26,17 @@ export const buildKnowledgeMemoryPrompt: Prompt = (params) => {
     tools.has("knowledge_ontology") &&
     (lookup || grep);
   const lines = ["## Knowledge Memory"];
+  // #208209: a workspace note can leave a fresh Knowledge reader without the claim.
+  if (tools.has("knowledge_remember")) {
+    lines.push(
+      "When the user tells you a durable fact without specifying where to save it, call knowledge_remember before replying, even without a save request. Put their supporting words in excerpt and attribute the claim to the speaker. A published receipt completes the save. Use Knowledge alone for automatic saves. Honor explicit requests to write to a workspace file such as MEMORY.md. Follow the privacy and retention rules below.",
+    );
+  }
+  if (grep) {
+    lines.push(
+      "For a question about a previously shared fact, start with knowledge_grep using the distinctive name or a few keywords from the question. Read the matching claim and answer from its evidence.",
+    );
+  }
   if (reads) {
     lines.push(
       "Knowledge is your durable memory of the user's world: entities (people, companies, projects, repositories, concepts and any other thing the active ontology can represent) and the facts, decisions, preferences and lessons about them.",
@@ -40,27 +51,40 @@ export const buildKnowledgeMemoryPrompt: Prompt = (params) => {
       );
     }
   }
+  // #208209: a fresh reader opened the attendance claim and missed the other speaker's city.
+  if (grep && record) {
+    lines.push(
+      'For questions about a saved dialogue, use knowledge_grep with the speaker and subject together (for example, "assistant cedar desk"). Open matching records by ID with knowledge_record to check who spoke, including when a hit shows only its headline. If a record is from the other speaker, check the remaining hits. The record gives the original sourceText, quotation date, and revision hash.',
+    );
+  }
   if (lookup && grep) {
     lines.push(
       "Use knowledge_lookup({ query }) only for an exact record ID, full title or declared alias; if it returns missing, use knowledge_grep before concluding that no relevant record exists.",
     );
   }
+  // #208209: the reader sent a text query to the automatic-recall mutation.
   if (recall) {
     lines.push(
-      "Use knowledge_recall only when the owner asks for something to be recalled automatically, such as a standing preference or recurring context; approve a short summary, never ingested source text.",
+      "knowledge_recall changes approval for automatic future reminders. Use it only when the owner explicitly requests automatic recall for an eligible record. Approve only a short summary and keep ingested source text out of approvals.",
     );
   }
   if ([...tools].some((t) => /^(lcm_|sessions_search$|sessions_history$)/.test(t))) {
     lines.push("Use the configured conversation-history workflow for transcript recall.");
   }
+  // #208209: saving only the user's attendance dropped the city named in the assistant's reply.
+  if (tools.has("knowledge_remember")) {
+    lines.push(
+      'When the user supplies a conversation to save, preserve the answers even when only the assistant gives them. Call knowledge_remember with the relevant turns in their original order. Example: knowledge_remember({"requestId":"a19d4e2b-39a6-4bad-88b1-f622b4ee6631","attribution":"desk delivery conversation","sourceDate":"2025-06-11","turns":[{"speaker":"user","text":"I ordered the cedar desk.","headline":"Cedar desk ordered"},{"speaker":"assistant","text":"It will be delivered to Malmö on June 14.","headline":"Cedar desk delivery in Malmö on June 14"}]}). Replace the example UUID with a fresh lowercase UUID for each save. Copy the speakers and their exact words. Mark questions and other supporting turns contextOnly so only asserted facts become claims. Put the supplied conversation date in sourceDate and include the specific answer in its headline. Exclude secrets and anything the user asked to leave out.',
+    );
+  }
   if (tools.has("knowledge_remember") || pages) {
     lines.push(
-      `Unprompted and silently, save what the user will still want known after this task ends: their decisions with rationale, preferences, corrections to your work, commitments, explicit remember requests, and final outcomes (something done, chosen, finished, cancelled or abandoned). Prefer what the user said over what you observed or did; save your own observations only when they are such an outcome. Do not save progress toward an outcome (steps taken, intermediate results, routine waiting, or an "as of" snapshot of something still changing) as claims or page content; the conversation already holds it. Constraints and blockers the user states, and anything they ask you to remember, still count.`,
+      `For proactive capture outside a supplied conversation, silently save what the user will still want known after this task ends: their decisions with rationale, preferences, corrections to your work, commitments, explicit remember requests, and final outcomes (something done, chosen, finished, cancelled or abandoned). Prefer what the user said over what you observed or did; save your own observations only when they are such an outcome. Do not save progress toward an outcome (steps taken, intermediate results, routine waiting, or an "as of" snapshot of something still changing) as claims or page content; the conversation already holds it. Constraints and blockers the user states, and anything they ask you to remember, still count.`,
     );
   }
   if (tools.has("knowledge_remember")) {
     lines.push(
-      `Save claims with knowledge_remember before your final reply on a task where any occurred: one call shaped knowledge_remember({ requestId, attribution, excerpt, items: [{ kind: "fact" | "preference" | "decision" | "commitment" | "event" | "belief", text, subject?, about? }] }): requestId a fresh lowercase UUID, a short attribution, the supporting conversation excerpt, one claim per item worded no more broadly than its excerpt supports, subject the exact page title or alias when you know it (otherwise omit it; one named entity page is inferred), and about naming what the claim concerns in your own words, without looking anything up. It is the fast path for one-off information: no search or readback first, and the claim needs no page. Its published receipt is the save. Skip guesses, secrets, and anything marked ‘don’t save.’ ${pages ? "Record your own conclusions on pages instead (below)." : "Skip your own inference."} Recording a commitment does not execute it.`,
+      `For individual claims outside a supplied dialogue, use knowledge_remember({ requestId, attribution, excerpt, items: [{ kind: "fact" | "preference" | "decision" | "commitment" | "event" | "belief", text, subject?, about? }] }): requestId a fresh lowercase UUID, a short attribution, the supporting conversation excerpt, one claim per item worded no more broadly than its excerpt supports, subject the exact page title or alias when you know it (otherwise omit it; one named entity page is inferred), and about naming what the claim concerns in your own words, without looking anything up. It is the fast path for one-off information: no search or readback first, and the claim needs no page. Its published receipt is the save. Skip guesses, secrets, and anything marked ‘don’t save.’ ${pages ? "Record your own conclusions on pages instead (below)." : "Skip your own inference."} Recording a commitment does not execute it.`,
     );
   }
   // Path-only keys name a directory, not a project; markup-shaped keys never reach the prompt.

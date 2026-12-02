@@ -1,4 +1,5 @@
 import type { TObject } from "typebox";
+import { Check } from "typebox/value";
 import { expect, it } from "vitest";
 import { contract } from "./contract.js";
 import { buildKnowledgeMemoryPrompt } from "./memory-prompt.js";
@@ -28,8 +29,10 @@ it("prompt call shapes match the knowledge tool schemas", () => {
   const text = prompt(["knowledge_grep", "knowledge_lookup", "knowledge_remember"]);
   const remember = text.match(/knowledge_remember\(\{.*?\}\] \}\)/u)?.[0];
   const [outer, item] = remember!.split(/\[\{|\}\]/u) as [string, string];
-  // requestId is optional only for the host pre-compaction flush, which agents never run.
-  expectShapeMatches(`${outer}}`, ops.remember.input as TObject, ["requestId"]);
+  // The schema also admits the dialogue form and host flushes without a request ID.
+  expectShapeMatches(`${outer}}`, ops.remember.input as TObject, ["requestId", "excerpt", "items"]);
+  const example = text.match(/knowledge_remember\((\{"requestId":.*?\})\)\./u);
+  expect(Check(ops.remember.input, JSON.parse(example![1]!))).toBe(true);
   expectShapeMatches(`${item}}`, RememberItem);
   expect([...item.matchAll(/"([^"]+)"/gu)].map((match) => match[1])).toStrictEqual(
     RememberItem.properties.kind.anyOf.map((kind: { const: string }) => kind.const),
@@ -45,4 +48,14 @@ it("prompt shows each call shape only with its tool", () => {
   expect(prompt(["knowledge_grep"])).not.toMatch(/knowledge_(lookup|remember)\(/u);
   expect(prompt(["knowledge_lookup"])).toMatch(/knowledge_lookup\(\{ query \}\)/u);
   expect(prompt(["knowledge_lookup"])).not.toMatch(/knowledge_(grep|remember)\(/u);
+});
+
+it("routes ordinary facts to Knowledge only when the session can save them", () => {
+  const writable = prompt(["knowledge_grep", "knowledge_remember"]);
+  const readOnly = prompt(["knowledge_grep"]);
+  const saveInstruction = writable.split("\n").find((line) => line.includes("MEMORY.md"));
+  expect(saveInstruction).toContain("knowledge_remember");
+  expect(saveInstruction).toContain("excerpt");
+  expect(saveInstruction).toMatch(/explicit requests to write/iu);
+  expect(readOnly).not.toContain("MEMORY.md");
 });

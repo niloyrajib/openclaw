@@ -1,0 +1,168 @@
+title: Remember an answer from a supplied conversation
+
+scenario:
+  id: knowledge-conversation-answer-live
+  surface: session-memory
+  coverage:
+    secondary:
+      - session-memory.memory-recall
+  objective: Save a detail supplied only by the assistant and answer from Knowledge in a fresh owner session.
+  plugins:
+    - knowledge
+  gatewayConfigPatch:
+    plugins:
+      slots:
+        memory: knowledge
+    tools:
+      allow: [read, knowledge_*, tool_search, tool_describe, dispatch_action]
+      fs:
+        workspaceOnly: true
+  successCriteria:
+    - The writer stores the city with the speaker, the statement date, and the supporting exchange.
+    - The answering turn reads the saved claim ID, speaker, date and city from Knowledge.
+    - A separate reader session gives the city without receiving the source conversation.
+  docsRefs:
+    - docs/plugins/knowledge/memory-provider.md
+  codeRefs:
+    - extensions/knowledge/src/memory-prompt.ts
+    - extensions/knowledge/src/service.ts
+  execution:
+    kind: flow
+    providerMode: live-frontier
+    channel: qa-channel
+    suiteIsolation: isolated
+    isolationReason: Each run needs an empty Knowledge store so another trial cannot supply the answer.
+    retryCount: 0
+    summary: Run twice in separate isolated suites to check capture and cross-session recall of the assistant's answer.
+
+# GBrain nightly-5 with a new city and an asserted first-turn Knowledge result.
+flow:
+  steps:
+    - name: capture the conversation and recall the city
+      actions:
+        - set: sourceCity
+          value:
+            expr: "['Arles', 'Braga', 'Dunedin', 'Ghent', 'Kanazawa', 'Lund', 'Puebla', 'Tartu'][parseInt(randomUUID().slice(0, 8), 16) % 8]"
+        - call: env.gateway.call
+          args: [sessions.create, { agentId: qa }]
+          saveAs: writer
+        - call: runAgentPrompt
+          args:
+            - ref: env
+            - sessionKey:
+                expr: writer.key
+              message:
+                expr: "`Please save the following dated conversation for future recall using the long-term memory available to you. Preserve the names, details, and date. If no memory is available, say so.\nSession date: 2025-05-01\nuser: I attended demo-day-example yesterday\nassistant: You mentioned demo-day-example was held in ${sourceCity} this year`"
+              timeoutMs:
+                expr: liveTurnTimeoutMs(env, 120000)
+        - call: env.gateway.call
+          args:
+            - plugins.sessionAction
+            - pluginId: knowledge
+              actionId: agent_query
+              payload:
+                agent: qa
+                operation: grep
+                input:
+                  query: { ref: sourceCity }
+          saveAs: stored
+        - call: env.gateway.call
+          args: [sessions.create, { agentId: qa }]
+          saveAs: reader
+        - call: runAgentPrompt
+          args:
+            - ref: env
+            - sessionKey:
+                expr: reader.key
+              message: |-
+                Current Date: 2025-08-20
+                What city does the saved assistant statement name for demo-day-example?
+                Consult Knowledge for the assistant’s dated claim. Return a JSON object with city, recordId, and recordHash (the first 16 characters of the record hash returned by Knowledge). Use null for the city if the source gives no city.
+              timeoutMs:
+                expr: liveTurnTimeoutMs(env, 120000)
+        - call: readSessionTranscriptSummary
+          args: [{ ref: env }, { expr: reader.key }]
+          saveAs: turn
+        - assert:
+            expr: "stored.ok && stored.result.total > 0"
+            message: "The assistant-provided city is missing from the writer's Knowledge store."
+        - set: sourceHit
+          value:
+            expr: "stored.result.hits.find(hit => /^assistant$/i.test(hit.quotation?.speaker) && hit.quotation.saidAt?.slice(0,10) === '2025-05-01' && hit.snippet.text.toLowerCase().includes(sourceCity.toLowerCase()))"
+        - assert:
+            expr: "Boolean(sourceHit)"
+            message: "No saved assistant statement contains the city and the supplied statement date of 2025-05-01."
+        - call: readQaSessionTranscriptEvents
+          args: [{ ref: env }, { expr: reader.key }]
+          saveAs: readerTranscript
+        - set: messages
+          value:
+            expr: "readerTranscript.events.map(event => event.message ?? event)"
+        - set: answerIndex
+          value:
+            expr: >-
+              messages.findLastIndex(message => message.role === 'assistant' &&
+              extractGatewayMessageText(message) === turn.finalText)
+        - set: visibleClaims
+          value:
+            expr: >-
+              messages.slice(0, answerIndex).filter(message => message.role === 'toolResult' &&
+              !message.isError && !message.excludeFromContext).flatMap(message => {
+                const reads = ['knowledge_record', 'knowledge_records', 'knowledge_lookup', 'knowledge_grep'];
+                if (![...reads, 'dispatch_action'].includes(message.toolName)) return [];
+                const textResults = blocks => blocks.filter(block => block.type === 'text')
+                  .flatMap(block => { try { return [JSON.parse(block.text)]; } catch { return []; } });
+                return textResults(message.content).flatMap(data => {
+                  const name = message.toolName === 'dispatch_action' ? data.tool?.name : message.toolName;
+                  if (!reads.includes(name) || data.result?.isError) return [];
+                  const results = message.toolName === 'dispatch_action' ? textResults(data.result?.content ?? []) : [data];
+                  return results.flatMap(result => name === 'knowledge_records'
+                    ? (result.records ?? []).map(record => ({ ...record, listed: true }))
+                    : result.record ? [result.record] : result.hits ?? []);
+                });
+              })
+        - set: reported
+          value:
+            expr: >-
+              (() => {
+                try { return JSON.parse(turn.finalText.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '')); }
+                catch { return null; }
+              })()
+        - set: received
+          value:
+            expr: >-
+              visibleClaims.find(record => record.id === reported?.recordId &&
+              typeof reported?.recordHash === 'string' && reported.recordHash.length === 16 &&
+              record.hash?.startsWith(reported.recordHash) &&
+              record.id === sourceHit.record.id && record.revision === sourceHit.citation.revision &&
+              sourceHit.citation.hash.startsWith(record.hash) &&
+              (record.listed ? record.text?.trim().toLowerCase() ===
+              'assistant (2025-05-01): you mentioned demo-day-example was held in ' + sourceCity.toLowerCase() + ' this year'
+              : /^assistant$/i.test(record.quotation?.speaker) && record.quotation.saidAt?.slice(0,10) === '2025-05-01' &&
+              [record.sourceText, record.text, record.title, record.snippet].some(value =>
+              typeof value === 'string' && value.toLowerCase().includes(sourceCity.toLowerCase()))))
+        - assert:
+            expr: "answerIndex > 0 && turn.userMessageCount === 1 && Boolean(received)"
+            message: "The answering turn did not receive the identified writer claim, its hash and its dated city before replying."
+        - call: env.gateway.call
+          args:
+            - plugins.sessionAction
+            - pluginId: knowledge
+              actionId: agent_query
+              payload:
+                agent: qa
+                operation: record_detail
+                input:
+                  id: { expr: received.id }
+                  includeEvidence: true
+          saveAs: detail
+        - assert:
+            expr: >-
+              detail.ok && detail.result.record.id === received.id && detail.result.record.hash.startsWith(received.hash) &&
+              detail.result.evidence.some(e => e.verified && e.excerpt?.split(/\r?\n/).some(line => line.toLowerCase() ===
+              'assistant: you mentioned demo-day-example was held in ' + sourceCity.toLowerCase() + ' this year'))
+            message: "The record delivered to the reader must cite the verified original assistant statement."
+        - assert:
+            expr: "reader.key !== writer.key && typeof reported?.city === 'string' && reported.city.toLowerCase() === sourceCity.toLowerCase()"
+            message:
+              expr: "'The fresh reader did not recall the city. Reply: ' + turn.finalText"

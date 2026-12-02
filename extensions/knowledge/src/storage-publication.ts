@@ -27,6 +27,7 @@ import { DEFAULT_HUB_PERCENTILE, pageBudgetRejection } from "./page-budget.js";
 import { PublicationFiles, type FileChange } from "./publication-files.js";
 import { recordPath } from "./record-path.js";
 import { withdrawnIds, eligible } from "./retrieval.js";
+import { statementMetadata } from "./source-descriptors.js";
 import {
   encodeRecordEvidence,
   readSourceDescriptor,
@@ -38,6 +39,7 @@ import {
   scopeKey,
   blocked,
   PageBudgetError,
+  type BatchRecordContext,
   type Plan,
   type Prepared,
 } from "./storage-types.js";
@@ -136,12 +138,7 @@ export class StoragePublication extends StorageJournal {
     actor: string,
     correction?: CorrectInput,
     sourceAttachment?: import("./model.js").Evidence,
-    batch?: {
-      id: string;
-      data: Prepared["data"];
-      snapshot: string;
-      occupied?: (path: string) => boolean;
-    },
+    batch?: BatchRecordContext,
     bodyEditReason?: string,
   ): Promise<Prepared> {
     const scope = scopeKey(access.scope);
@@ -253,6 +250,7 @@ export class StoragePublication extends StorageJournal {
     const metadata: Envelope = previous
       ? { ...previous.metadata, title: input.title, revision, updated_at: now }
       : {
+          ...statementMetadata(batch?.statement, corrected?.metadata, input),
           format: "knowledge-record-v1",
           id,
           revision,

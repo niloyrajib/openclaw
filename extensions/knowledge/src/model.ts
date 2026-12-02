@@ -12,6 +12,37 @@ export const id = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{7,95}$" });
 const timestamp = Type.String({
   pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
 });
+export const StatementSource = Type.Object(
+  {
+    speaker: Type.String({ minLength: 1, maxLength: 200, pattern: "^[^\\r\\n]*\\S[^\\r\\n]*$" }),
+    saidAt: Type.Optional(Type.String({ minLength: 10, maxLength: 40 })),
+  },
+  { additionalProperties: false },
+);
+export type StatementSource = Static<typeof StatementSource>;
+/** Delimiters in the speaker name must not be confused with the beginning of their words. */
+export const speakerLabel = (speaker: string) =>
+  /[:"\\]/u.test(speaker) ? JSON.stringify(speaker) : speaker;
+/** Punctuation-containing speaker names were literal labels in the first published draft. */
+export function statementWords(speaker: string, passage: string): string | undefined {
+  const escaped = `${speakerLabel(speaker)}: `;
+  const prefix = passage.startsWith(escaped) ? escaped : `${speaker}: `;
+  return passage.startsWith(prefix) ? passage.slice(prefix.length) : undefined;
+}
+export const statementLabel = ({ speaker, saidAt }: StatementSource) =>
+  saidAt ? `${speaker} (${saidAt})` : speaker;
+/** Indented Markdown keeps each line of supplied source literal, including links and HTML. */
+export const statementBody = (source: StatementSource, words: string) =>
+  `${statementLabel(source)}: ${words}`
+    .split("\n")
+    .map((line) => "    " + line)
+    .join("\n");
+export const PublishedStatement = Type.Object({
+  format: Type.Literal("knowledge-statement-v1"),
+  ...StatementSource.properties,
+  passageKey: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+});
+export type PublishedStatement = Static<typeof PublishedStatement>;
 export const strings = Type.Array(text(), { maxItems: 100 });
 export const Recall = Type.Object(
   {
@@ -226,6 +257,8 @@ export const Envelope = Type.Object(
         Type.Literal("belief"),
       ]),
     ),
+    // Authored vaults may already use this key. Only the tagged citation denotes captured speech.
+    source_quotation: Type.Optional(Type.Unknown()),
     assertion_origin: Type.Optional(
       Type.Union([
         Type.Literal("source"),

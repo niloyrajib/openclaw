@@ -22,7 +22,7 @@ import {
 import { digest, type SampleVault } from "./vault.js";
 
 type Snapshot = Awaited<ReturnType<SampleVault["scan"]>>;
-type Row = { row: ChronicleOutput["items"][number]; source?: LoadedRecord };
+type Row = { row: ChronicleOutput["items"][number]; source?: LoadedRecord; author?: LoadedRecord };
 
 /** Render a compact source-addressable temporal result without exposing raw frontmatter. */
 function item(
@@ -86,6 +86,7 @@ export function chronicle(
   data: Snapshot,
   binding: string,
   requested: TimelineInput,
+  isLiteral: (record: LoadedRecord, preview: string) => boolean,
   withdrawn = new Set<string>(),
   onDay?: DayInput,
 ): ChronicleOutput {
@@ -155,7 +156,10 @@ export function chronicle(
   };
   // Admit each row together with its source summary and final continuation metadata.
   for (const build of matched.slice(offset, offset + limit)) {
-    const { row, source } = build();
+    const { row, source, author } = build();
+    if (author && isLiteral(author, row.summary)) {
+      row.literalStatementBody = true;
+    }
     const sources = result.sources ? [...result.sources] : undefined;
     if (sources && source && !sources.some((r) => r.id === source.id)) {
       sources.push(reference(source, visible));
@@ -224,7 +228,7 @@ function recordRows(
         : record.kind === "page"
           ? record
           : undefined;
-      return { row, ...(source ? { source } : {}) };
+      return { row, author: record, ...(source ? { source } : {}) };
     });
 }
 
@@ -282,6 +286,7 @@ function groupedRows(
           ...(row.note ? { noteRecord: row.note.id } : {}),
           ...(links.length ? { links } : {}),
         },
+        ...(row.author ? { author: row.author } : {}),
         ...(source ? { source } : {}),
       };
     });

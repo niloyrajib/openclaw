@@ -9,18 +9,13 @@ import { eligible } from "./retrieval.js";
 import { pageRow, summaryRow } from "./tool-rows.js";
 import { digest, type SampleVault } from "./vault.js";
 
-// Compact rows carry a claim's text from its card; pages and relationships carry identity.
-const compact = (r: LoadedRecord, records: LoadedRecord[]) =>
-  summaryRow(
-    { ...recordSummary(r), ...(r.kind === "claim" ? { card: claimCard(r, records) } : {}) },
-    r.metadata.superseded_by,
-  );
 export const CONNECTION_RESPONSE_BYTES = 24 * 1024;
 
 export function connections(
   data: Awaited<ReturnType<SampleVault["scan"]>>,
   requested: Static<typeof ConnectionsInput>,
   withdrawn = new Set<string>(),
+  makeCard = claimCard,
 ): Static<typeof ConnectionsOutput> {
   const full = requested.view === "full";
   if (requested.includeCards && !full) {
@@ -33,8 +28,15 @@ export function connections(
   const merged = requested.historical ? undefined : mergeRedirects(data.records).get(requested.id);
   const redirectedFrom = merged && !withdrawn.has(requested.id) ? requested.id : undefined;
   const input = redirectedFrom ? { ...requested, id: merged! } : requested;
+  // Only materialize the requested page, including any retained passage its card must verify.
+  const compact = (r: LoadedRecord) =>
+    summaryRow(
+      { ...recordSummary(r), ...(r.kind === "claim" ? { card: makeCard(r, records) } : {}) },
+      r.metadata.superseded_by,
+    );
   const links = linkTargets(data.records, records);
-  const rows: Static<typeof ConnectionsOutput>["connections"] = [];
+  type Connection = Static<typeof ConnectionsOutput>["connections"][number];
+  const rows: Array<() => Connection> = [];
   if (records.some((r) => r.id === input.id)) {
     for (const r of records) {
       const m = r.metadata,
@@ -58,14 +60,14 @@ export function connections(
       }
       for (const direction of directions) {
         if (!input.direction || input.direction === direction) {
-          rows.push(
+          rows.push(() =>
             full
               ? {
                   direction,
                   record: {
                     ...recordSummary(r),
                     ...(input.includeCards && r.kind === "claim"
-                      ? { card: claimCard(r, records) }
+                      ? { card: makeCard(r, records) }
                       : {}),
                   },
                   ...(r.kind === "relationship"
@@ -74,7 +76,7 @@ export function connections(
                   evidence: (m.evidence ?? []).slice(0, 3),
                   evidenceTruncated: (m.evidence?.length ?? 0) > 3,
                 }
-              : { direction, ...compact(r, records) },
+              : { direction, ...compact(r) },
           );
         }
       }
@@ -98,7 +100,7 @@ export function connections(
       if (source.id === current.id) {
         for (const target of records) {
           if (targets.has(target.id) && target.id !== source.id) {
-            rows.push(
+            rows.push(() =>
               full
                 ? {
                     direction: "links",
@@ -107,12 +109,12 @@ export function connections(
                     evidence: [],
                     evidenceTruncated: false,
                   }
-                : { direction: "links", ...compact(target, records) },
+                : { direction: "links", ...compact(target) },
             );
           }
         }
       } else if (targets.has(current.id)) {
-        rows.push(
+        rows.push(() =>
           full
             ? {
                 direction: "backlinks",
@@ -121,7 +123,7 @@ export function connections(
                 evidence: [],
                 evidenceTruncated: false,
               }
-            : { direction: "backlinks", ...compact(source, records) },
+            : { direction: "backlinks", ...compact(source) },
         );
       }
     }
@@ -129,7 +131,7 @@ export function connections(
   const offset = input.offset ?? 0,
     limit = input.limit ?? 20;
   const snapshot = digest(JSON.stringify(records.map((r) => [r.id, r.path, r.hash])));
-  const envelope = (page: typeof rows): Static<typeof ConnectionsOutput> => {
+  const envelope = (page: Connection[]): Static<typeof ConnectionsOutput> => {
     const endpointIds = new Set(
       page.flatMap((r) => {
         if ("record" in r) {
@@ -158,7 +160,7 @@ export function connections(
   };
   let result = envelope([]);
   for (const row of rows.slice(offset, offset + limit)) {
-    const candidate = envelope([...result.connections, row]);
+    const candidate = envelope([...result.connections, row()]);
     if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > CONNECTION_RESPONSE_BYTES) {
       if (!result.connections.length) {
         throw new Error(

@@ -29,8 +29,9 @@ import { createKnowledgeMemoryRuntime } from "./memory-provider.js";
 import { locatePluginFiles } from "./plugin-files.js";
 import { queryFreshness } from "./query-freshness.js";
 import { registerRecallGateHook } from "./recall-gate-hook.js";
+import { resolveRememberInput } from "./remember-contract.js";
 import type { StorageOperations } from "./storage-host.js";
-import { scopeKey } from "./storage-types.js";
+import { canonical, scopeKey } from "./storage-types.js";
 import { createStoreOperations } from "./store-assignments.js";
 import type { StoreRuntime } from "./store-runtime.js";
 import { parsePolicy } from "./stores-config.js";
@@ -356,7 +357,8 @@ export function createKnowledgeService(
         );
       },
       // Same flush rule as save_page; the claim texts stand in for the title.
-      remember: (input, context) => {
+      remember: (source, context) => {
+        const input = resolveRememberInput(source);
         const flushId = context.source === "tool" ? context.tool.memoryFlush?.flushId : undefined;
         if (input.requestId === undefined && !flushId) {
           return Promise.reject(
@@ -370,7 +372,12 @@ export function createKnowledgeService(
             ...input,
             requestId:
               input.requestId ??
-              deriveMemoryFlushRequestId(flushId!, input.items.map((i) => i.text).join("\n")),
+              deriveMemoryFlushRequestId(
+                flushId!,
+                source.turns !== undefined || source.sourceDate !== undefined
+                  ? createHash("sha256").update(canonical(input)).digest("hex")
+                  : input.items.map((i) => i.text).join("\n"),
+              ),
           },
           context,
         );

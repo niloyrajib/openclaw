@@ -117,7 +117,7 @@ export class KnowledgeStorage extends StorageConversations {
     return this.run(access, async (vault) => {
       const data = await vault.scan();
       access.assertCurrent();
-      return this.store.withDatabase((db) =>
+      const result = this.store.withDatabase((db) =>
         keywordSearch(
           db,
           data,
@@ -127,6 +127,8 @@ export class KnowledgeStorage extends StorageConversations {
           withdrawnIds(db, this.retrievalBinding(access)),
         ),
       );
+      vault.verifyHitStatements(data.records, result.hits);
+      return result;
     });
   }
   async verify(input: VerifyInput, access: VaultAccess): Promise<VerifyOutput> {
@@ -163,9 +165,10 @@ export class KnowledgeStorage extends StorageConversations {
     return this.run(access, async (vault) => {
       const data = await vault.scan();
       access.assertCurrent();
-      return this.store.withDatabase((db) =>
-        connections(data, input, withdrawnIds(db, this.retrievalBinding(access))),
+      const withdrawn = this.store.withDatabase((db) =>
+        withdrawnIds(db, this.retrievalBinding(access)),
       );
+      return connections(data, input, withdrawn, vault.claimCards());
     });
   }
   /** Enumerates approved automatic-recall projections without returning record bodies. */
@@ -281,6 +284,7 @@ export class KnowledgeStorage extends StorageConversations {
           data,
           this.retrievalBinding(access),
           input,
+          vault.literalStatementPreviews(),
           withdrawnIds(db, this.retrievalBinding(access)),
           day,
         ),

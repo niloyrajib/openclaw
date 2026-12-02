@@ -1,11 +1,19 @@
 import type { SourceIdentity } from "./ingestion-contract.js";
 import type { MergeReport } from "./merge-write.js";
-import type { LoadedRecord, Scope } from "./model.js";
+import type { LoadedRecord, PublishedStatement, Scope } from "./model.js";
 import { CorrectInput, WithdrawInput, type Receipt } from "./mutation-contract.js";
 import type { FileChange } from "./publication-files.js";
 import type { ActivityOrigin } from "./session-activity.js";
 import { Manifest } from "./store-manifest.js";
 import type { SampleVault } from "./vault.js";
+export type BatchRecordContext = {
+  id: string;
+  data: Prepared["data"];
+  snapshot: string;
+  occupied?: (path: string) => boolean;
+  statement?: PublishedStatement;
+};
+
 export const canonical = (x: unknown): string =>
   JSON.stringify(x, (_, v) =>
     v && typeof v === "object" && !Array.isArray(v)

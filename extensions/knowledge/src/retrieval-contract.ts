@@ -1,7 +1,7 @@
 import { Type, type Static } from "typebox";
 import { TemporalFilters } from "./chronicle-contract.js";
 import { Summary } from "./inspection-contract.js";
-import { text, Envelope } from "./model.js";
+import { text, Envelope, StatementSource } from "./model.js";
 import { QueryFreshness } from "./query-freshness.js";
 
 const filters = {
@@ -45,6 +45,7 @@ const Via = Type.Object(
 );
 const hit = Type.Object({
   record: Summary,
+  quotation: Type.Optional(StatementSource),
   citation: Type.Object({
     id: text(96),
     path: text(500),

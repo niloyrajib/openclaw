@@ -1,3 +1,7 @@
+/** Largest rendered conversation excerpt retained by one remember call. */
+export const REMEMBER_EXCERPT_MAX_BYTES = 16 * 1024;
+/** Maximum literal source preview returned alongside a claim. The evidence reader pages the rest. */
+export const STATEMENT_PREVIEW_CHARS = 200;
 /** Durable UTF-8 record bytes, including frontmatter; not a transport allowance. */
 export const RECORD_MAX_BYTES = 5_000_000;
 /** Ontology, manifests and inline source files keep their independent bound. */
