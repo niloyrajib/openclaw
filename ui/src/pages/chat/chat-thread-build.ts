@@ -46,6 +46,7 @@ import {
 } from "./chat-system-notice.ts";
 import type { BuildChatItemsProps } from "./chat-thread-build.types.ts";
 import {
+  attachCanvasToTurn,
   canvasAssistantItemKey,
   collectCanvasTurns,
   reconcileLiveCanvasPreviews,
@@ -64,8 +65,6 @@ import {
   canvasPreviewBaseIdentity,
   createCanvasAssistantMessage,
   extractChatMessagePreview,
-  findCanvasInsertionIndex,
-  findNearestAssistantMessage,
   hasRenderableNormalizedMessage,
   insertionIndexesForBounds,
   type ChatProjection,
@@ -405,6 +404,7 @@ export function buildChatItems(
     );
     return pending ? { ...bounds, beforeKey: pending.key } : (bounds ?? undefined);
   };
+  const widgetTails: Array<{ item: ChatItem; bounds?: TurnInsertionBounds }> = [];
   for (const { projection, preview, afterSend } of toolItems) {
     if (!preview) {
       continue;
@@ -419,48 +419,22 @@ export function buildChatItems(
     const canvasBounds = boundToPendingInputs(
       resolveRunBounds(canvasRunBounds, projection.item.message.runId, afterSend),
     );
-    const { minimum: canvasMinimumIndex, maximum: canvasMaximumIndex } = insertionIndexesForBounds(
-      items,
-      canvasBounds ?? undefined,
-    );
-    const assistant = findNearestAssistantMessage(
-      items,
-      preview.timestamp,
-      canvasMinimumIndex,
-      canvasMaximumIndex,
-    );
-    if (assistant) {
-      items[assistant.index] = {
-        ...assistant.item,
-        message: appendCanvasBlockToAssistantMessage(
-          assistant.item.message,
-          preview.preview,
-          preview.text,
-        ),
-      };
+    const inputKey =
+      preview.preview.render === "input" ? preview.preview.viewId : preview.preview.inputViewId;
+    if (inputKey && !searchFiltering) {
+      // A live widget follows its turn’s prose, including text not yet in history.
+      // Keep its presentation key when its real document replaces the input.
+      widgetTails.push({
+        item: {
+          kind: "message",
+          key: `widget:${inputKey}`,
+          message: createCanvasAssistantMessage(preview, preview.timestamp),
+        },
+        bounds: canvasBounds,
+      });
       continue;
     }
-    if (searchFiltering) {
-      continue;
-    }
-    const insertionIndex = findCanvasInsertionIndex(
-      items,
-      preview.timestamp,
-      canvasMinimumIndex,
-      canvasMaximumIndex,
-    );
-    const nextItem = items[insertionIndex];
-    const nextTimestamp =
-      nextItem?.kind === "message" ? rawMessageTimestamp(nextItem.message) : null;
-    const timestamp =
-      preview.timestamp != null && nextTimestamp != null
-        ? Math.min(preview.timestamp, nextTimestamp)
-        : preview.timestamp;
-    items.splice(insertionIndex, 0, {
-      kind: "message",
-      key: canvasAssistantItemKey(projection.item.message, preview, projection.item.key),
-      message: createCanvasAssistantMessage(preview, timestamp),
-    });
+    attachCanvasToTurn(items, projection.item, preview, canvasBounds, searchFiltering);
   }
   const projections: ChatProjection[] = [];
   const keyedSegments = segments.filter(streamSegmentHasItemId);
@@ -705,6 +679,9 @@ export function buildChatItems(
       ...optionalRunIdentity(liveRunId),
     });
   }
+  for (const { item, bounds } of widgetTails) {
+    items.splice(insertionIndexesForBounds(items, bounds).maximum, 0, item);
+  }
   if (showWorkingIndicator) {
     const workingProgress = resolveProgress();
     const workingRunId = props.runId ?? workingProgress.runId;
@@ -714,7 +691,8 @@ export function buildChatItems(
       startedAt: workingProgress.startedAt,
       ...optionalRunIdentity(workingRunId),
     };
-    if (facts && !activeReasoning && !searchFiltering) {
+    // A cached onset uses the indicator slot; with widgets there, rebuild on the first token.
+    if (facts && !activeReasoning && !searchFiltering && !widgetTails.length) {
       streamOnset = prepareChatStreamOnset(props, items, indicator, hasEmptyLiveStream);
     }
     appendActiveRunItem(items, activeTurnBounds, indicator);
