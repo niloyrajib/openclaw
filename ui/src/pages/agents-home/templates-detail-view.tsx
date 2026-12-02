@@ -192,7 +192,12 @@ function TemplatePersonality(props: {
 }
 
 function TemplateContents(props: { view: TemplatesCatalogViewProps }) {
-  const contents = createMemo(() => props.view.readDetail()!.contents);
+  const detail = () => props.view.readDetail()!;
+  const contents = createMemo(() => detail().contents);
+  const agentDescription = () => {
+    const description = detail().agentDescription?.trim();
+    return description && description !== detail().summary?.trim() ? description : undefined;
+  };
   const automation = createTemplateAutomationDialog();
   // SOUL.md reads as the Template's personality; the page lists no other workspace files.
   const soul = createMemo(() =>
@@ -200,6 +205,7 @@ function TemplateContents(props: { view: TemplatesCatalogViewProps }) {
   );
   return (
     <>
+      <Show when={agentDescription()}>{(description) => <p>{description()}</p>}</Show>
       <Show when={soul()} keyed>
         {(file) => (
           <section class="plugin-catalog-detail__readme-section templates-personality">
@@ -295,15 +301,35 @@ function TemplateMetadata(props: {
   return (
     <>
       {renderPackageMetadata({
-        loading: props.loading,
-        security: props.detail?.security,
         version: props.detail?.version ?? props.entry.latestVersion,
         updatedAt: props.entry.updatedAtMs,
-        createdAt: props.detail?.createdAtMs,
         downloads: props.entry.downloads,
-        categories: props.detail?.categories,
         rail: { links: undefined },
       })}
+      <Show when={props.loading}>
+        <div
+          class="plugin-metadata__loading"
+          role="status"
+          aria-label={t("pluginsPage.detailLoading")}
+        >
+          <span class="plugin-metadata__placeholder skeleton" aria-hidden="true" />
+        </div>
+      </Show>
+      <Show
+        when={
+          props.detail &&
+          (props.detail.security ||
+            props.detail.createdAtMs !== undefined ||
+            props.detail.categories?.length)
+        }
+      >
+        {renderPackageMetadata({
+          security: props.detail?.security,
+          createdAt: props.detail?.createdAtMs,
+          categories: props.detail?.categories,
+          rail: { links: undefined },
+        })}
+      </Show>
     </>
   );
 }
@@ -335,8 +361,9 @@ export function TemplatesDetailView(props: { view: TemplatesCatalogViewProps }) 
             <SettingsPage wide carapace>
               <PluginDetailShell
                 id="template-catalog-detail"
-                name={detail()?.agentName ?? selected().displayName}
-                summary={detail()?.agentDescription ?? selected().summary}
+                // The manifest name belongs to the agent Add creates, not the catalog listing.
+                name={selected().displayName}
+                summary={selected().summary}
                 backHref={pathForRoute("templates", view().basePath)}
                 backLabel={t("tabs.templates")}
                 onBack={view().onBack}

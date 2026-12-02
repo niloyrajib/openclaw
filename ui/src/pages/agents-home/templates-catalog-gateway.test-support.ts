@@ -53,11 +53,14 @@ export function createTemplateCatalogFixture(runtime: () => { browser: Browser; 
   return async function fixture(
     viewport: { width: number; height: number; timezoneId?: string } = { width: 1440, height: 900 },
     entry: ClawHubTemplateCatalogEntry = workflowOperator,
-    detailPublisher: Partial<Pick<ClawHubTemplateCatalogEntry, "ownerHandle" | "official">> = {},
-    loading = false,
+    detailPresentation: Partial<
+      Pick<ClawHubTemplateCatalogDetail, "ownerHandle" | "official" | "agentDescription">
+    > = {},
+    loading: boolean | "detail" = false,
     colorScheme: "light" | "dark" = "light",
     linkPreviews = false,
     catalogEntries: ClawHubTemplateCatalogEntry[] = [entry],
+    path = "templates",
   ) {
     const { browser, baseUrl } = runtime();
     const context = await browser.newContext({
@@ -71,12 +74,12 @@ export function createTemplateCatalogFixture(runtime: () => { browser: Browser; 
     const page = await context.newPage();
     const gateway = await installTemplateCatalogGateway(page, {
       entry,
-      detailPublisher,
+      detailPresentation,
       loading,
       linkPreviews,
       catalogEntries,
     });
-    await page.goto(`${baseUrl}templates`);
+    await page.goto(`${baseUrl}${path}`);
     return { page, gateway };
   };
 }
@@ -85,13 +88,15 @@ async function installTemplateCatalogGateway(
   page: Page,
   options: {
     entry: ClawHubTemplateCatalogEntry;
-    detailPublisher: Partial<Pick<ClawHubTemplateCatalogEntry, "ownerHandle" | "official">>;
-    loading: boolean;
+    detailPresentation: Partial<
+      Pick<ClawHubTemplateCatalogDetail, "ownerHandle" | "official" | "agentDescription">
+    >;
+    loading: boolean | "detail";
     linkPreviews: boolean;
     catalogEntries: ClawHubTemplateCatalogEntry[];
   },
 ) {
-  const { entry, detailPublisher, loading, linkPreviews, catalogEntries } = options;
+  const { entry, detailPresentation, loading, linkPreviews, catalogEntries } = options;
   await page.addInitScript({ content: createControlUiMockSameOriginGatewayScript() });
   return installMockGateway(page, {
     automaticallyFetchFavicons: linkPreviews,
@@ -106,7 +111,9 @@ async function installTemplateCatalogGateway(
         ],
       },
     ],
-    heldMethods: loading ? ["templates.catalog.search"] : [],
+    heldMethods: loading
+      ? [loading === "detail" ? "templates.catalog.detail" : "templates.catalog.search"]
+      : [],
     featureMethods: [
       "openclaw.chat",
       "templates.catalog.search",
@@ -142,7 +149,7 @@ async function installTemplateCatalogGateway(
       "templates.catalog.detail": {
         detail: {
           ...entry,
-          ...detailPublisher,
+          ...detailPresentation,
           version: "1.2.0",
           agentId: "workflow-operator",
           agentName: "Workflow Operator",
