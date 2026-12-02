@@ -25,6 +25,7 @@ import {
 import { resolveAuthProfileDisplayNameTarget } from "../../agents/auth-profiles/display-name.js";
 import { refreshRuntimeAuthProfileStoreSources } from "../../agents/auth-profiles/runtime-snapshots.js";
 import type { RuntimeAuthProfileStore } from "../../agents/auth-profiles/types.js";
+import { resolveProviderModelAuthPolicy } from "../../agents/model-auth-policy.js";
 import { resolveProviderIdForAuth } from "../../agents/provider-auth-aliases.js";
 import { signInNeedsApiKeyForVoice } from "../../agents/voice-sign-in-policy.js";
 import type { OpenClawConfig } from "../../config/config.js";
@@ -594,6 +595,13 @@ export const modelsAuthStatusHandlers: GatewayRequestHandlers = {
             };
             if (includeProfileIdentity) {
               const credential = store.profiles[prof.profileId];
+              if (providerKey === "openai" && credential?.type === "oauth" && credential.authFlow) {
+                profile.authRequirement = resolveProviderModelAuthPolicy({
+                  provider: providerKey,
+                  mode: credential.type,
+                  authFlow: credential.authFlow,
+                }).authRequirement;
+              }
               profile.refreshExpiresAt =
                 credential?.type === "oauth" ? credential.refreshExpiresAt : undefined;
               const planLabel =
