@@ -1,8 +1,10 @@
+import { homedir } from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { ConfigAuditRecord } from "../../../config/io.audit.js";
+import { readRecentConfigAuditRecords, type ConfigAuditRecord } from "../../../config/io.audit.js";
+import { hashConfigRaw } from "../../../config/io.read-helpers.js";
 import { getRecord } from "../../../config/legacy.shared.js";
-import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import type { ConfigFileSnapshot, OpenClawConfig } from "../../../config/types.js";
 import {
   providerModelEntries,
   resolveConfiguredModelCatalogOwnership,
@@ -66,15 +68,18 @@ function hasAuditProvenance(params: {
 /** Repairs audit-proven model metadata written by the historical runtime-materialization bug. */
 export function repairGeneratedModelMetadataCorruption(params: {
   config: OpenClawConfig;
+  writeConfig?: OpenClawConfig;
   authoredRoot: unknown;
   configPath: string;
   currentHash: string | null;
   loadAuditRecords: () => readonly ConfigAuditRecord[];
 }): { config: OpenClawConfig; changes: string[]; warnings: string[] } {
+  const writeConfig = params.writeConfig ?? params.config;
   let next: OpenClawConfig | undefined;
   let auditRecords: readonly ConfigAuditRecord[] | undefined;
   const changes: string[] = [];
   const warnings: string[] = [];
+  const authoredProviders = getRecord(getRecord(getRecord(params.authoredRoot)?.models)?.providers);
   for (const { providerId, provider, modelIndex, model } of providerModelEntries(
     params.config.models?.providers,
   )) {
@@ -82,10 +87,8 @@ export function repairGeneratedModelMetadataCorruption(params: {
     if (!modelId || !hasGeneratedFallbackFingerprint(model)) {
       continue;
     }
-    const authoredProvider = getRecord(
-      getRecord(getRecord(params.authoredRoot)?.models)?.providers,
-    )?.[providerId];
-    const authoredModels = getRecord(authoredProvider)?.models;
+    const authoredProvider = getRecord(authoredProviders?.[providerId]);
+    const authoredModels = authoredProvider?.models;
     const authoredCandidate = Array.isArray(authoredModels)
       ? getRecord(authoredModels[modelIndex])
       : undefined;
@@ -122,7 +125,22 @@ export function repairGeneratedModelMetadataCorruption(params: {
       );
       continue;
     }
-    const repairedModel = (next ??= structuredClone(params.config)).models!.providers![providerId]!
+    if (params.writeConfig) {
+      // The migration may have replaced this row or changed its transport.
+      const targetProvider = writeConfig.models?.providers?.[providerId];
+      const target = getRecord(targetProvider?.models[modelIndex]);
+      if (
+        !target ||
+        target.id !== modelId ||
+        !hasGeneratedFallbackFingerprint(target) ||
+        (target.api ?? targetProvider?.api) !== (authoredModel.api ?? authoredProvider?.api) ||
+        (target.baseUrl ?? targetProvider?.baseUrl) !==
+          (authoredModel.baseUrl ?? authoredProvider?.baseUrl)
+      ) {
+        continue;
+      }
+    }
+    const repairedModel = (next ??= structuredClone(writeConfig)).models!.providers![providerId]!
       .models[modelIndex]!;
     for (const field of GENERATED_MODEL_FIELDS) {
       Reflect.deleteProperty(repairedModel, field);
@@ -131,5 +149,21 @@ export function repairGeneratedModelMetadataCorruption(params: {
       `Removed audit-proven generated model metadata from ${modelPath}: cost, input, maxTokens, reasoning.`,
     );
   }
-  return { config: next ?? params.config, changes, warnings };
+  return { config: next ?? writeConfig, changes, warnings };
+}
+
+export function repairSnapshotModelMetadata(
+  snapshot: ConfigFileSnapshot,
+  config: OpenClawConfig,
+  writeConfig?: OpenClawConfig,
+) {
+  return repairGeneratedModelMetadataCorruption({
+    config,
+    writeConfig,
+    authoredRoot: snapshot.parsed,
+    configPath: snapshot.path,
+    currentHash: hashConfigRaw(snapshot.raw),
+    loadAuditRecords: () =>
+      readRecentConfigAuditRecords({ env: process.env, homedir, limit: 2048 }),
+  });
 }

@@ -546,6 +546,16 @@ async function runDoctorConfigPreflightOperation(
     modelBillingRouteMigrationSource ??=
       snapshot.sourceConfigBeforeMigrations ?? snapshot.sourceConfig;
     const repair = automaticConfigRepair;
+    if (options.doctorOnlyStateMigrations && snapshot.sourceConfig.models?.providers) {
+      const { repairSnapshotModelMetadata } =
+        await import("./doctor/shared/model-metadata-corruption-repair.js");
+      // This write consumes the hash that proves the historical model overrides.
+      const metadata = pluginMetadata.run({ config: snapshot.sourceConfig }, () =>
+        repairSnapshotModelMetadata(snapshot, snapshot.sourceConfig, repair.writeConfig),
+      );
+      repair.writeConfig = metadata.config;
+      repair.changes.push(...metadata.changes);
+    }
     await measurePreflightStep("automatic-config-repair", () =>
       pluginMetadata.run({ config: repair.config }, () =>
         commitAutomaticConfigRepair(
