@@ -1,9 +1,32 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
 import { resolveUserPath } from "../utils.js";
 import { isPluginNpmManagedPath, isPluginNpmProjectDir } from "./install-paths.js";
 import { resolveRetainedManagedNpmInstallPackageInfo } from "./managed-npm-retention.js";
 import { listManagedPluginNpmRootsSync } from "./npm-project-roots.js";
+
+/** A managed project may still exist after its package directory disappears. */
+export function resolveManagedPluginNpmPackage(npmRoot: string, packageDir: string) {
+  const info = resolveRetainedManagedNpmInstallPackageInfo(packageDir);
+  if (
+    info &&
+    ((path.relative(npmRoot, info.projectRoot) === "" &&
+      isPluginNpmManagedPath({
+        managedPath: packageDir,
+        npmDir: npmRoot,
+        allowMissing: true,
+      })) ||
+      isPluginNpmProjectDir({
+        packageName: info.packageName,
+        projectDir: info.projectRoot,
+        npmDir: npmRoot,
+      }))
+  ) {
+    return info;
+  }
+  return null;
+}
 
 /** Selects active managed projects without discovering unrelated generations. */
 export function listManagedPluginNpmRootsForInstallRecords(params: {
@@ -25,17 +48,9 @@ export function listManagedPluginNpmRootsForInstallRecords(params: {
       continue;
     }
     const packageDir = resolveUserPath(record.installPath, params.env);
-    const info = resolveRetainedManagedNpmInstallPackageInfo(packageDir);
-    if (
-      info &&
-      ((path.relative(npmRoot, info.projectRoot) === "" &&
-        isPluginNpmManagedPath({ managedPath: packageDir, npmDir: npmRoot })) ||
-        isPluginNpmProjectDir({
-          packageName: info.packageName,
-          projectDir: info.projectRoot,
-          npmDir: npmRoot,
-        }))
-    ) {
+    const info = resolveManagedPluginNpmPackage(npmRoot, packageDir);
+    // An absent package alone must not select the entire shared legacy root.
+    if (info && (path.relative(npmRoot, info.projectRoot) !== "" || existsSync(packageDir))) {
       roots.add(info.projectRoot);
     }
   }

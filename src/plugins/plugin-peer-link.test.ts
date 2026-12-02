@@ -656,16 +656,42 @@ describe("plugin peer links", () => {
     "repairs a registered npm plugin when the operator-owned extensions root is a symlink",
     async () => {
       const root = makeTempDir();
-      const realExtensionsDir = path.join(root, "real-extensions");
+      const { packageDir, linkPath } = peerFixture("package-copy", false, path.join(root, "npm"));
       const extensionsDir = path.join(root, "extensions");
-      fs.mkdirSync(realExtensionsDir, { recursive: true });
-      fs.symlinkSync(realExtensionsDir, extensionsDir, "dir");
-      const { packageDir, linkPath } = peerFixture("package-copy", true, root);
+      const registered = { ...registeredRepair(packageDir), stateDir: root, extensionsDir };
+      const warn = vi.fn();
+      await reconcileRegisteredOpenClawHostLinks({ ...registered, logger: { warn } });
+      expect(warn).not.toHaveBeenCalled();
+
+      fs.mkdirSync(extensionsDir);
+      await repairInstalledOpenClawHostLinks({
+        ...registered,
+        managedNpmRoots: [],
+        logger: { warn },
+      });
+      expect(warn).not.toHaveBeenCalled();
+
+      fs.rmdirSync(extensionsDir);
+      fs.symlinkSync(path.dirname(packageDir), extensionsDir, "dir");
       writeJson(path.join(packageDir, "package.json"), {
         name: "email",
         dependencies: { openclaw: "2026.7.1" },
       });
-      const result = await reconcileRegisteredOpenClawHostLinks(registeredRepair(packageDir));
+      writeJson(path.join(packageDir, "openclaw.plugin.json"), {
+        id: "peer-plugin",
+        configSchema: { type: "object" },
+      });
+      await repairInstalledOpenClawHostLinks({
+        ...registered,
+        managedNpmRoots: [],
+        installRecords: { other: { source: "npm", installPath: packageDir } },
+        logger: { warn },
+      });
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "Skipped registered plugin other: resolves to another plugin.",
+      );
+      expect(fs.lstatSync(linkPath).isDirectory()).toBe(true);
+      const result = await reconcileRegisteredOpenClawHostLinks(registered);
 
       expect(result.repaired).toBe(1);
       expectHostLink(linkPath);
