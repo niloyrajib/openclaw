@@ -82,7 +82,15 @@ async function prepareRestartStore(
   try {
     summaries = await readSessionEntrySummariesInWorker(target);
     entries = summaries.filter(({ sessionKey, entry }) => {
-      if (entry.resumeAfterRestart || entry.mainRestartRecovery || entry.lifecycleRunId) {
+      if (
+        entry.resumeAfterRestart ||
+        entry.mainRestartRecovery ||
+        entry.lifecycleRunId ||
+        // A native receipt precedes the lifecycle start write, so its unreleased writer is enough.
+        (entry.nativeRestartRecovery &&
+          (entry.nativeRestartRecovery.state !== "running" ||
+            entry.nativeRestartRecovery.runId === entry.activeWriterRunId))
+      ) {
         return true;
       }
       // A settled requester has no run marker but can still owe a child result.

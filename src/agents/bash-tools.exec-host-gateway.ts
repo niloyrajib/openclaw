@@ -107,13 +107,19 @@ export async function processGatewayAllowlist(
   params: ProcessGatewayAllowlistParams,
 ): Promise<ProcessGatewayAllowlistResult> {
   const deny = createGatewayExecDenial(params);
-  const { approvals, hostSecurity, hostAsk, askFallback } = await resolveExecHostApprovalContext({
+  const {
+    approvals,
+    hostSecurity,
+    hostAsk,
+    askFallback: configuredAskFallback,
+  } = await resolveExecHostApprovalContext({
     agentId: params.agentId,
     security: params.security,
     ask: params.ask,
     bypassHostApprovalFloors: params.bypassHostApprovalFloors,
     host: "gateway",
   });
+  const askFallback = params.requiresForegroundAllowOnce ? "deny" : configuredAskFallback;
   const cwdAuthorizationBound = hostSecurity === "allowlist" || hostAsk !== "off";
   const capturedCwd = cwdAuthorizationBound
     ? await captureApprovedCwdSnapshot(params.workdir)
@@ -789,7 +795,8 @@ export async function processGatewayAllowlist(
       register: registerGatewayApproval,
       askFallback,
       resolveTimedOut: applyTimedOutAllowlistFallback,
-      requiresExplicitApproval: requiresInlineEvalApproval,
+      requiresExplicitApproval:
+        requiresInlineEvalApproval || params.requiresForegroundAllowOnce === true,
       requiresAutoReviewHumanApproval:
         autoReviewRequiresHumanApproval ||
         requiresHeredocApproval ||
@@ -873,7 +880,8 @@ export async function processGatewayAllowlist(
         signal: params.signal,
         askFallback,
         resolveTimedOut: applyTimedOutAllowlistFallback,
-        requiresExplicitApproval: requiresInlineEvalApproval,
+        requiresExplicitApproval:
+          requiresInlineEvalApproval || params.requiresForegroundAllowOnce === true,
         requiresAutoReviewHumanApproval:
           autoReviewRequiresHumanApproval ||
           requiresHeredocApproval ||
@@ -912,6 +920,9 @@ export async function processGatewayAllowlist(
       }
       const { approvedByAsk } = resolvedDecision;
       let { deniedReason } = resolvedDecision;
+      if (params.requiresForegroundAllowOnce && decision !== "allow-once") {
+        deniedReason ??= "approval-required";
+      }
 
       if (!approvedByAsk && hasAllowlistMiss) {
         deniedReason = deniedReason ?? "allowlist-miss";
@@ -962,7 +973,13 @@ export async function processGatewayAllowlist(
 
     // Keep the original run and its delivery callback until approval resolves.
     // Only callers with an explicit follow-up owner may detach this work.
-    if (unavailableReason === null && params.approvalFollowupMode === undefined) {
+    if (params.requiresForegroundAllowOnce && unavailableReason !== null) {
+      return deny("approval-unavailable", approvalId);
+    }
+    if (
+      unavailableReason === null &&
+      (params.requiresForegroundAllowOnce || params.approvalFollowupMode === undefined)
+    ) {
       const emitApprovalLifecycle = (phase: "waiting-approval" | "approval-resolved") => {
         if (params.runId) {
           emitAgentEvent({

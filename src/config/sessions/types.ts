@@ -715,6 +715,8 @@ export type InternalSessionEntryCore = SessionEntryCore & {
   activeWriterRunId?: string;
   /** Admitted native shell calls whose terminal transcript write has not been acknowledged. */
   pendingShellCalls?: import("./session-restart-resume-scope.js").PendingSessionShellCalls;
+  /** Internal receipt for an admitted native turn whose tool effects cannot be replayed blindly. */
+  nativeRestartRecovery?: { runId: string; state: "running" | "held" | "releasing" };
   /** Canonical remote repository awaiting preparation by this exact session generation. */
   pendingProjectGitUrl?: string;
   /** Authorized worktree intent awaiting preparation by an admitted turn. */

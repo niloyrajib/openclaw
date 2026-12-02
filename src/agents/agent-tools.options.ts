@@ -136,6 +136,8 @@ export type OpenClawCodingToolsOptions = {
   AgentRunChannelContext;
 
 export type InternalCodingToolsOptions = OpenClawCodingToolsOptions & {
+  /** Core-only binding for an isolated foreground exec surface. */
+  isolatedLocalRunner?: ExecToolDefaults["isolatedLocalRunner"];
   readDelegationConfig?: OpenClawToolsOptions["readDelegationConfig"];
   /** Internal listing owner pins discovery changes or renders a read-only inventory. */
   githubPublicationConfigurationAware?: true;

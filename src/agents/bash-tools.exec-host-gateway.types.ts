@@ -10,6 +10,8 @@ import type {
 import type { AgentToolResult } from "./runtime/index.js";
 
 export type ProcessGatewayAllowlistParams = ExecHostCommandParams & {
+  /** Isolated local placement has no fallback, policy auto-run, or detached approval owner. */
+  requiresForegroundAllowOnce?: boolean;
   workdir: string;
   /** Released scratch-bound grants only; never sent to approval creation. */
   legacyScratchRequestedEnv?: Record<string, string>;

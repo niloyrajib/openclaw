@@ -427,6 +427,7 @@ export function createCoreCodingTools(options: CoreCodingToolsOptions): AnyAgent
   const shell: AnyAgentTool[] = [];
   if (
     options.shellTools !== "disabled" &&
+    !options.execDefaults.isolatedLocalRunner &&
     options.applyPatchEnabled &&
     (!sandboxRoot || allowWorkspaceWrites)
   ) {
@@ -478,8 +479,10 @@ export function createCoreCodingTools(options: CoreCodingToolsOptions): AnyAgent
             }
           : undefined,
       }),
-      createLazyProcessTool(options.processDefaults),
     );
+    if (!options.execDefaults.isolatedLocalRunner) {
+      shell.push(createLazyProcessTool(options.processDefaults));
+    }
   }
   options.recordToolPrepStage?.("shell-tools");
 

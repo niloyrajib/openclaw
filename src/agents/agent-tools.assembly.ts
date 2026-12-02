@@ -269,6 +269,7 @@ export function* assembleOpenClawCodingTools(
               ...options?.exec,
               ...effectiveExecPolicy,
               spillOwner: options?.spillOwner,
+              isolatedLocalRunner: options?.isolatedLocalRunner,
               config: options?.exec?.config ?? options?.config,
               preparedRunEnvironment: options?.exec?.preparedRunEnvironment,
               reviewer: options?.exec?.reviewer ?? execConfig.reviewer,

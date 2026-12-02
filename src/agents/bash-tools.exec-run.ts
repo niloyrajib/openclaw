@@ -71,6 +71,10 @@ import {
   resolveExecLifetime,
   resolveExecTimeoutDefaults,
 } from "./exec-tool-timeout.js";
+import {
+  assertIsolatedLocalExecArgs,
+  ISOLATED_LOCAL_EXEC_ENV,
+} from "./isolated-local-tool-runner.js";
 import { bindShellProcess, markShellCallResult } from "./shell-call-receipt.js";
 import { resolveStoredSubagentCapabilities } from "./subagents/spawn/subagent-capabilities.js";
 import { withPreparedSessionCapabilityRead } from "./subagents/spawn/subagent-session-store.js";
@@ -81,7 +85,8 @@ import { withoutGatewayToolCallerIdentity } from "./tools/gateway-caller-context
 type GatewayApprovalResult = Awaited<ReturnType<typeof processGatewayAllowlist>>;
 
 export function createExecTool(defaults?: ExecToolDefaults) {
-  const secretEgressEnabled = isSecretEgressProxyActive();
+  const isolatedLocalRunner = defaults?.isolatedLocalRunner;
+  const secretEgressEnabled = !isolatedLocalRunner && isSecretEgressProxyActive();
   const cleanupMs = defaults?.cleanupMs;
   const requestOwners =
     (defaults && readExecRequestOwners(defaults)) ??
@@ -126,7 +131,9 @@ export function createExecTool(defaults?: ExecToolDefaults) {
   );
   // An owner that has no later turn to collect a handle turns continuation off for good.
   const backgroundAvailable =
-    defaults?.allowBackground !== false && (defaults?.processToolAvailabilityRef?.value ?? true);
+    !isolatedLocalRunner &&
+    defaults?.allowBackground !== false &&
+    (defaults?.processToolAvailabilityRef?.value ?? true);
   const [defaultTimeoutSec, serviceTimeoutSec] = resolveExecTimeoutDefaults(defaults);
   const defaultPathPrepend = normalizePathPrepend(defaults?.pathPrepend);
   let safeBinPolicy: ReturnType<typeof resolveExecSafeBinRuntimePolicy> | undefined;
@@ -211,6 +218,9 @@ export function createExecTool(defaults?: ExecToolDefaults) {
         return reviewCommand(transcript ? { ...input, transcript } : input);
       };
       let params = requestPreparation.normalizeParams(args);
+      if (isolatedLocalRunner) {
+        assertIsolatedLocalExecArgs(params);
+      }
       // A required command remains an owned tool call until its terminal result is collected.
       // Explicit detached services retain their existing independent process lifetime.
       const allowBackground = backgroundAvailable && params.awaitResults !== true;
@@ -273,6 +283,15 @@ export function createExecTool(defaults?: ExecToolDefaults) {
         );
       }
       const host = resolveExecHost(params, defaults);
+      if (
+        isolatedLocalRunner &&
+        (host !== "gateway" ||
+          elevatedRequested ||
+          approvalTransport ||
+          defaults?.bypassHostApprovalFloors)
+      ) {
+        throw new Error("Isolated exec requires local, non-elevated Gateway approval.");
+      }
       assertDurableExecAvailable(params, host, allowBackground);
       // host=node ignores background and runs synchronously: it keeps ordinary timeouts.
       const startsService = allowBackground && params.background === true && host !== "node";
@@ -332,6 +351,15 @@ export function createExecTool(defaults?: ExecToolDefaults) {
         ask = "off";
       }
       const autoReview = modePolicy.autoReview && ask === modePolicy.ask && !bypassApprovals;
+      if (isolatedLocalRunner) {
+        // Never turn an allowlist-only denial into permission to ask for an exception.
+        if (modePolicy.security !== "full" && modePolicy.ask === "off") {
+          throw new Error(
+            "Isolated exec requires a policy that permits one-time Gateway approval.",
+          );
+        }
+        ask = "always";
+      }
 
       const sandbox = host === "sandbox" ? defaults?.sandbox : undefined;
       if (host === "sandbox" && !sandbox) {
@@ -413,17 +441,17 @@ export function createExecTool(defaults?: ExecToolDefaults) {
         if (elevatedRequested) {
           logInfo("exec: elevated command");
         }
-        if (!resolveExecEnvPrepared) {
+        if (!isolatedLocalRunner && !resolveExecEnvPrepared) {
           params = await requestPreparation.prepareParamsWithResolvedExecEnv(params, {
             hookContext,
           });
         }
 
         const resolvedExecEnvState = requestPreparation.getResolvedExecEnvPreparedState(params);
-        const storeEnv = await resolveStoreEnv();
-        const subagentExecution = await resolveSubagentExecution();
+        const storeEnv = isolatedLocalRunner ? undefined : await resolveStoreEnv();
+        const subagentExecution = !isolatedLocalRunner && (await resolveSubagentExecution());
         signal?.throwIfAborted();
-        const storeBindings = storeEnv.secretEgressBindings ?? [];
+        const storeBindings = storeEnv?.secretEgressBindings ?? [];
         const useSecretEgress = secretEgressEnabled && host === "gateway" && !params.durable;
         const secretEgressBindings = useSecretEgress ? storeBindings : undefined;
         if (secretEgressEnabled && params.durable && storeBindings.length) {
@@ -435,20 +463,27 @@ export function createExecTool(defaults?: ExecToolDefaults) {
           throw new Error("Secret egress proxy requires an admitted agent run instance");
         }
         const { env, requestedEnv, legacyScratchRequestedEnv, executionContext } =
-          resolvePreparedExecEnvironment({
-            execParams: params,
-            host,
-            sandbox,
-            channelContext: defaults?.channelContext,
-            subagentExecution,
-            defaultPathPrepend,
-            pluginEnv: resolvedExecEnvState?.pluginEnv,
-            storeEnv: host === "gateway" ? storeEnv.env : undefined,
-            storeSecretEnv: useSecretEgress ? storeEnv.secretSentinels : undefined,
-            ...preparedRunEnvironment,
-            scratchEnv: await requestPreparation.prepareScratchEnv(host),
-            warnings,
-          });
+          isolatedLocalRunner
+            ? {
+                env: { ...ISOLATED_LOCAL_EXEC_ENV },
+                requestedEnv: undefined,
+                legacyScratchRequestedEnv: undefined,
+                executionContext: undefined,
+              }
+            : resolvePreparedExecEnvironment({
+                execParams: params,
+                host,
+                sandbox,
+                channelContext: defaults?.channelContext,
+                subagentExecution,
+                defaultPathPrepend,
+                pluginEnv: resolvedExecEnvState?.pluginEnv,
+                storeEnv: host === "gateway" ? storeEnv?.env : undefined,
+                storeSecretEnv: useSecretEgress ? storeEnv?.secretSentinels : undefined,
+                ...preparedRunEnvironment,
+                scratchEnv: await requestPreparation.prepareScratchEnv(host),
+                warnings,
+              });
 
         const hostApprovalParams = () => ({
           admitShellDispatch,
@@ -476,7 +511,7 @@ export function createExecTool(defaults?: ExecToolDefaults) {
           ask,
           bypassHostApprovalFloors: defaults?.bypassHostApprovalFloors,
           participationDenyMisses: defaults?.participationDenyMisses,
-          autoReview,
+          autoReview: !isolatedLocalRunner && autoReview,
           autoReviewer,
           signal,
           strictInlineEval: defaults?.strictInlineEval,
@@ -511,7 +546,7 @@ export function createExecTool(defaults?: ExecToolDefaults) {
         }
 
         const githubProfileDir =
-          host === "gateway" && preparedRunEnvironment.managedLocalIdentity
+          !isolatedLocalRunner && host === "gateway" && preparedRunEnvironment.managedLocalIdentity
             ? preparedRunEnvironment.localIdentityEnv.GH_CONFIG_DIR
             : undefined;
 
@@ -541,6 +576,7 @@ export function createExecTool(defaults?: ExecToolDefaults) {
           gatewayApproval = await processGatewayAllowlist({
             ...hostApprovalParams(),
             legacyScratchRequestedEnv,
+            requiresForegroundAllowOnce: isolatedLocalRunner !== undefined,
             workdir,
             secretEgressBindings,
             durable: params.durable ? durableNotifications : undefined,
@@ -588,6 +624,7 @@ export function createExecTool(defaults?: ExecToolDefaults) {
           execCommand: execCommandOverride,
           workdir,
           env,
+          isolatedLocalRunner,
           secretEgressBindings,
           durable: params.durable ? durableNotifications : undefined,
           sessionId: defaults?.sessionId,

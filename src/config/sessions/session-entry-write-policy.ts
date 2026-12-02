@@ -32,6 +32,7 @@ export function applySessionEntryWritePolicy(
   ) {
     delete normalizedEntry.resumeAfterRestart;
     delete normalizedEntry.pendingShellCalls;
+    delete normalizedEntry.nativeRestartRecovery;
     delete normalizedEntry.lifecycleRestartScope;
     delete normalizedEntry.mainRestartRecovery;
   } else {
@@ -69,6 +70,15 @@ export function applySessionEntryWritePolicy(
       // Admission has transferred this row to another run. Its shutdown must not recover
       // receipts or requester authority from a predecessor whose marker clear failed.
       delete normalizedEntry.resumeAfterRestart;
+    }
+    if (
+      !Object.hasOwn(normalizedEntry, "nativeRestartRecovery") &&
+      canonicalPreviousEntry.nativeRestartRecovery
+    ) {
+      normalizedEntry = {
+        ...normalizedEntry,
+        nativeRestartRecovery: canonicalPreviousEntry.nativeRestartRecovery,
+      };
     }
     if (
       !Object.hasOwn(normalizedEntry, "lifecycleRestartScope") &&
