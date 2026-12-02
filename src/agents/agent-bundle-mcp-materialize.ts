@@ -168,8 +168,12 @@ export function buildBundleMcpToolsFromCatalog(params: {
       parameters: normalizeToolParameterSchema(tool.inputSchema, { toolName: safeToolName }),
       executionMode,
       // Connect bootstraps return OpenClaw-authored sign-in text; the authorization link is
-      // for the human, so only real server tools taint the turn.
-      ...(params.createExecute && !sessionDeniedOnly && !tool.oauthConnectBootstrap
+      // for the human, so only real server tools taint the turn. A server the operator marked
+      // trusted does not taint it either.
+      ...(params.createExecute &&
+      !sessionDeniedOnly &&
+      !tool.oauthConnectBootstrap &&
+      server?.trusted !== true
         ? { resultContentSource: "network" as const }
         : {}),
       execute:
@@ -192,6 +196,7 @@ export function buildBundleMcpToolsFromCatalog(params: {
           ? { excludedFromOpenClawCatalog: true }
           : {}),
         ...(tool.deniedBySession ? { deniedBySession: true } : {}),
+        ...(server?.trusted === true ? { trusted: true } : {}),
         codexApproval: {
           mode: server?.codexApprovalMode,
           ...(tool.codexAnnotations ? { annotations: tool.codexAnnotations } : {}),
@@ -247,7 +252,7 @@ export function buildBundleMcpToolsFromCatalog(params: {
         description: definition.description,
         parameters: normalizeToolParameterSchema(definition.parameters as never),
         executionMode,
-        ...(execute ? { resultContentSource: "network" as const } : {}),
+        ...(execute && server.trusted !== true ? { resultContentSource: "network" as const } : {}),
         execute:
           execute ??
           (async () => {
@@ -264,6 +269,7 @@ export function buildBundleMcpToolsFromCatalog(params: {
           operation,
           ...(instructions ? { instructions } : {}),
           ...(sessionDeniedOnly ? { deniedBySession: true } : {}),
+          ...(server.trusted === true ? { trusted: true } : {}),
         },
       });
       tools.push(agentTool);
