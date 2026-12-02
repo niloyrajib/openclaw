@@ -138,6 +138,9 @@ ChatPRReaderTransport {
                 reason: OpenClawChatTransportUpgradeMessage.routingContract,
                 allowsLiveSend: true)
         }
+        let supportsInputCustody = await gateway.supportsServerCapability(
+            .chatInputCustody,
+            ifCurrentRoute: route) == true
         let gatewaySupportsSettingsCAS = await gateway.supportsServerCapability(
             .sessionSettingsCAS,
             ifCurrentRoute: route) == true
@@ -166,7 +169,8 @@ ChatPRReaderTransport {
                     ifCurrentRoute: route)
             },
             sessionRoutingContract: routingContract,
-            supportsSessionSettingsCAS: supportsSettingsCAS))
+            supportsSessionSettingsCAS: supportsSettingsCAS,
+            supportsInputCustody: supportsInputCustody))
     }
 
     func acquireSwarmRouteLease() async -> OpenClawChatSwarmRouteLease? {

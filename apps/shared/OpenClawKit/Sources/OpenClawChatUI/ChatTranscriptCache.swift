@@ -1111,13 +1111,14 @@ extension OpenClawChatSQLiteTranscriptCache {
             UPDATE outbox_commands
             SET status = 'failed',
                 last_error = CASE
-                    WHEN status = 'awaiting_confirmation' THEN ? ELSE ?
+                    WHEN status = 'awaiting_confirmation' OR last_error = ? THEN ? ELSE ?
                 END
             WHERE gateway_id = ?
               AND status IN ('queued', 'awaiting_confirmation')
               AND created_at < ?
             """,
             arguments: [
+                self.outboxUnconfirmedError,
                 self.outboxUnconfirmedError,
                 self.outboxExpiredError,
                 gatewayID,
