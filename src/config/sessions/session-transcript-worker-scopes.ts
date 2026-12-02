@@ -91,10 +91,14 @@ export async function withHistoryDatabase<T>(
     }
     historyDatabaseScopes.set(key, retained);
     if (historyDatabaseScopes.size > MAX_RETAINED_HISTORY_DATABASES) {
-      const oldest = historyDatabaseScopes.entries().next().value!;
-      oldest[1].scope.close();
-      historyDatabaseScopes.delete(oldest[0]);
-      return { ok: true, value, closedHistoryDatabase: oldest[1].database };
+      // Evict the oldest scope no sibling lane is reading; the cache may exceed its cap until one is.
+      for (const [identity, oldest] of historyDatabaseScopes) {
+        oldest.scope.closeIfIdle();
+        if (!oldest.scope.hasRetainedConnection) {
+          historyDatabaseScopes.delete(identity);
+          return { ok: true, value, closedHistoryDatabase: oldest.database };
+        }
+      }
     }
     return { ok: true, value };
   } catch (error) {
@@ -108,11 +112,16 @@ export async function withHistoryDatabase<T>(
   }
 }
 
-/** Close every retained history database, as isolate exit would. */
+/**
+ * Close every retained history database no task is reading, as isolate exit would. Lanes of one
+ * shared host share these scopes; a sibling lane's read in progress keeps its scope open.
+ */
 export function closeHistoryDatabaseScopes(): void {
   for (const [identity, retained] of historyDatabaseScopes) {
-    retained.scope.close();
-    historyDatabaseScopes.delete(identity);
+    retained.scope.closeIfIdle();
+    if (!retained.scope.hasRetainedConnection) {
+      historyDatabaseScopes.delete(identity);
+    }
   }
 }
 
