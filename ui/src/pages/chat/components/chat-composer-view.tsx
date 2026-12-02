@@ -9,16 +9,17 @@ import { Icon } from "../../../components/solid/icon.tsx";
 import { McpAppContextStrip } from "../../../components/solid/mcp-app-context-strip.tsx";
 import "../../../styles/chat/composer-surface.css";
 import "../../../styles/chat/composer-mobile.css";
+import { preserveComposerActionTarget } from "../../../lib/composer-input.ts";
 import { shouldHandleNavigationClick } from "../../../lib/navigation-click.ts";
 import { useOptionalApplication } from "../../../lib/reactive/context.ts";
 import { elementRef } from "../../../lib/reactive/element-ref.ts";
 import { t } from "../../../lib/reactive/i18n.ts";
+import "../../../styles/chat/composer-context-strip.css";
 import type {
   BindComposerActionMenu,
   ComposerMenuAction,
 } from "../../../plugins/control-ui-actions.ts";
 import type { ChatComposerPlusMenuView } from "../composer-capability-types.ts";
-import "../../../styles/chat/composer-context-strip.css";
 import { hasVisibleChatActivityPills } from "./chat-activity-pills-visibility.ts";
 import { createChatAttachmentInputHandle } from "./chat-attachment-inputs.ts";
 import { ChatAttachmentInputs } from "./chat-attachment-inputs.tsx";
@@ -580,7 +581,7 @@ export function renderChatComposerView(
               </div>
             </div>
 
-            <div class="agent-chat__composer-footer">
+            <div class="agent-chat__composer-footer" onMouseDown={preserveComposerActionTarget}>
               <div class="agent-chat__composer-lead agent-chat__composer-meta">
                 <ChatComposerPlusMenu
                   menu={{

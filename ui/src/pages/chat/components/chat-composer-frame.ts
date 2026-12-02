@@ -551,6 +551,7 @@ export function createChatComposerContext(
     (goalComposer.mode?.action === "start" ||
       chatGoalCreationObjective(visibleDraft) !== undefined);
   const runControlsProps = {
+    mobileComposer: props.mobileComposer,
     canAbort: showAbortableUi,
     canSend: canSubmitDraft(visibleDraft),
     submitDisabledReason: props.submitDisabledReason,
@@ -583,11 +584,6 @@ export function createChatComposerContext(
     readDictation: dictation ? () => dictation : undefined,
     talkReady: devicePicker.realtimeStatus === "ready",
     onDirectDictationStart: handleDictationStart,
-    onPrimaryActionPointerDown: (event: PointerEvent) => {
-      if (composerInput.composerInputHasFocus(state.composerTextarea)) {
-        event.preventDefault();
-      }
-    },
   };
   const clearSlashMenu =
     props.modelSwitching && state.slashMenu.state.slashMenuCommand?.key === "think";
