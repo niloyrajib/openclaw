@@ -415,6 +415,7 @@ describe("runCronIsolatedAgentTurn delivery policy", () => {
       });
       const prompt = runPrompt(embedded());
       expect(prompt).toContain("<safe-external>wrapped hook</safe-external>");
+      expect(prompt).toContain("Your final reply is not sent to anyone.");
       expect(prompt).toContain("This is an unattended scheduled run.");
       expect(prompt.indexOf("<safe-external>")).toBeLessThan(
         prompt.indexOf("This is an unattended scheduled run"),
