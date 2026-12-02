@@ -296,9 +296,7 @@ describe("subagent registry seam flow", () => {
     schedulerWork = observeSwarmSchedulerWork();
     resetGatewayWorkAdmission();
     vi.clearAllMocks();
-    mocks.callGateway.mockReset();
-    mocks.captureSubagentCompletionReply.mockReset().mockResolvedValue("final completion reply");
-    mocks.cleanupBrowserSessionsForLifecycleEnd.mockReset().mockResolvedValue(undefined);
+    mocks.resetCompletionDeliveryMocks();
     loadBrowserMaintenanceSurface.mockReset().mockResolvedValue(null);
     vi.mocked(cleanupBrowserSessionsForLifecycleEnd).mockImplementation(
       mocks.cleanupBrowserSessionsForLifecycleEnd,

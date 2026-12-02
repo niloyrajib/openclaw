@@ -1,9 +1,10 @@
 /** Compact current-turn snapshots; instructions belong in the stable system prompt. */
+import type { RunTaint } from "../../packages/agent-core/src/turn-taint.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { buildTemporalContextText, TEMPORAL_CONTEXT_HEADING } from "./date-time.js";
 import {
   readRuntimeContextConversationData,
-  type RuntimeContextFragment,
+  type HostRuntimeContextFragment,
 } from "./internal-runtime-context.js";
 import {
   buildMediaTaskRuntimeContext,
@@ -47,9 +48,10 @@ export async function buildRuntimeFactsContext(
     sessionTarget?: AgentRunSessionTarget;
     runId?: string;
     sentHistory: readonly unknown[];
+    runTaint?: RunTaint;
   },
-): Promise<RuntimeContextFragment[]> {
-  const facts =
+): Promise<HostRuntimeContextFragment[]> {
+  const facts: HostRuntimeContextFragment[] =
     params.executionHost === false
       ? []
       : await buildExecutionHostRuntimeFacts({ ...params, includeEmptySnapshots: true });
@@ -61,10 +63,15 @@ export async function buildRuntimeFactsContext(
     runId: params.runId,
     includeSpawnContext: canSpawn,
   });
+  // An unchanged pending snapshot is already in sentHistory and reaches the model there.
+  if (subagentContext?.turnTainted && params.runTaint) {
+    params.runTaint.markTainted();
+  }
   if (subagentContext || canSpawn) {
     facts.push({
       kind: "conversation-data",
-      text: subagentContext ?? `${SUBAGENT_SNAPSHOT_HEADINGS[0]}\nnone`,
+      text: subagentContext?.text ?? `${SUBAGENT_SNAPSHOT_HEADINGS[0]}\nnone`,
+      ...(subagentContext?.turnTainted ? { turnTainted: true } : {}),
     });
   }
   const media = await buildMediaTaskRuntimeContext({ ...params, includeEmptySnapshots: true });

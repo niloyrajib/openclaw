@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { validateAgentParams } from "../../../../packages/gateway-protocol/src/validators/agents.js";
 import { awaitGateBeforeSettlement, withinTest } from "../../../../test/helpers/promise.js";
 import type { SessionEntry } from "../../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
@@ -33,6 +34,7 @@ import { createReplyOperation } from "../../../sessions/session-controller.opera
 import { createDeferredCore } from "../../../shared/deferred.js";
 import type { AdmittedRunOperatorAuthority } from "../../admitted-run-context.js";
 import { createTestOperatorAuthority } from "../../admitted-run-context.test-support.js";
+import { createAgentTurnTaintState } from "../../embedded-agent-runner/run/turn-taint-state.js";
 import * as embeddedRuns from "../../embedded-agent-runner/runs.js";
 import { taskCompletionEvents } from "../../subagent-test-fixtures.test-helpers.js";
 import { withGatewayToolCallerIdentity } from "../../tools/gateway-caller-context.js";
@@ -184,6 +186,46 @@ function steering(
   fixture.state.active = true;
   return { queueMessage, input, operation };
 }
+
+it.each([false, true])(
+  "applies child provenance when an active requester consumes its result (%s)",
+  async (tainted) => {
+    const fixture = setup("subagent_announce");
+    fixture.params.turnTainted = tainted || undefined;
+    const { input, operation } = steering(fixture, async (_text, options) => {
+      const recorder = options?.userTurnTranscriptRecorder;
+      assert(recorder?.message);
+      const turn = createAgentTurnTaintState(false, operation);
+      expect(turn.isTainted()).toBe(false);
+      recorder.markRuntimePersisted(recorder.message);
+      expect(turn.isTainted()).toBe(tainted);
+    });
+    fixture.params.controllerInput = input;
+    expect(await fixture.startDelivery()).toMatchObject({ path: "steered", delivered: true });
+  },
+);
+
+it("carries network provenance into a new requester turn after a yield", async () => {
+  const fixture = setup("subagent_settle");
+  fixture.params.turnTainted = true;
+  const delivery = fixture.startDelivery();
+  await fixture.dispatchEntered.promise;
+  const [, request, options] = fixture.dispatch.mock.calls[0] ?? [];
+  expect(options?.turnTainted).toBe(true);
+  expect(request?.inputProvenance).toMatchObject({
+    kind: "inter_session",
+    sourceTool: "subagent_settle",
+  });
+  expect(validateAgentParams(request)).toBe(true);
+  expect(
+    validateAgentParams({
+      ...request,
+      inputProvenance: { kind: "inter_session", turnTainted: true },
+    }),
+  ).toBe(false);
+  fixture.dispatchDone.resolve(response([{ text: "Summary received" }], sentDeliveryStatus));
+  await delivery;
+});
 
 it.each(["rpc", "restart"])(
   "settles a private completion interrupted by %s",

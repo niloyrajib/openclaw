@@ -10,7 +10,10 @@ import {
 import { prepareTerminalAssistantReply } from "../../assistant-terminal-reply.js";
 import { wrapPromptDataBlock } from "../../sanitize-for-prompt.js";
 import { extractStoredAssistantText } from "../../tools/chat-history-text.js";
-import { resolveSubagentCompletionResultText } from "../completion/subagent-completion-result.js";
+import {
+  resolveSubagentCompletionResult,
+  resolveSubagentCompletionResultText,
+} from "../completion/subagent-completion-result.js";
 import { resolveSubagentChildAgentId } from "../registry/subagent-child-owner-match.js";
 import {
   SUBAGENT_ENDED_REASON_GATEWAY_RESTART,
@@ -34,7 +37,11 @@ type SubagentAnnounceResultDeps = Pick<
   findSessionTranscriptArchiveEventReadOnly: typeof import("../../../config/sessions/session-history.js").findSessionTranscriptArchiveEventReadOnly;
 };
 
-export type PreparedAnnounceResult = { text: string | undefined; isCurrent: () => boolean };
+export type PreparedAnnounceResult = {
+  text: string | undefined;
+  turnTainted?: true;
+  isCurrent: () => boolean;
+};
 
 type SubagentFinalAnswerDeps = Omit<SubagentAnnounceResultDeps, "readSubagentRun">;
 
@@ -63,16 +70,17 @@ export async function readSubagentRunAnnounceResultUsing(
     );
   };
   const terminalReply = child.completion?.terminalReply;
-  const capturedResult = resolveSubagentCompletionResultText(child);
+  const capturedResult = resolveSubagentCompletionResult(child);
+  const turnTainted = capturedResult?.turnTainted;
   if (
     !capturedResult ||
     terminalReply?.disposition !== "visible" ||
     child.execution.outcome?.status !== "ok"
   ) {
-    return { text: capturedResult, isCurrent };
+    return { text: capturedResult?.text, turnTainted, isCurrent };
   }
   if (!resolveSubagentChildAgentId(child)) {
-    return { text: capturedResult, isCurrent };
+    return { text: capturedResult?.text, turnTainted, isCurrent };
   }
   const answer = await readSubagentRunFinalAnswerUsing(child, deps, () => {
     if (!isCurrent()) {
@@ -84,10 +92,11 @@ export async function readSubagentRunAnnounceResultUsing(
   if (!answer) {
     return {
       text: `[truncated-by-retention: complete child answer unavailable]\n${terminalReply.text}`,
+      turnTainted,
       isCurrent,
     };
   }
-  return { text: answer.text, isCurrent };
+  return { text: answer.text, turnTainted: answer.turnTainted ?? turnTainted, isCurrent };
 }
 
 /**
@@ -98,7 +107,7 @@ export async function readSubagentRunFinalAnswerUsing(
   child: SubagentRunRecord,
   deps: SubagentFinalAnswerDeps,
   assertCurrent?: () => void,
-): Promise<{ text: string; completedAt?: number } | undefined> {
+): Promise<{ text: string; completedAt?: number; turnTainted?: true } | undefined> {
   const runId = child.runId;
   const childAgentId = resolveSubagentChildAgentId(child);
   if (!childAgentId) {
@@ -149,13 +158,14 @@ export async function readSubagentRunFinalAnswerUsing(
               ).text,
             ).text,
           ).text;
+    const metadata = asOptionalObjectRecord(message?.["__openclaw"]);
     return answer
       ? {
           text: answer,
+          ...(metadata?.turnTainted === true ? { turnTainted: true as const } : {}),
           // An ordinary stop can be a checkpoint or a CLI diagnostic, not the run's final.
           completedAt:
-            message?.stopReason === "stop" &&
-            asOptionalObjectRecord(message["__openclaw"])?.runTerminal === true
+            message?.stopReason === "stop" && metadata?.runTerminal === true
               ? asFiniteNumber(message.timestamp)
               : undefined,
         }

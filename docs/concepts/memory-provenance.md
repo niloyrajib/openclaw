@@ -300,6 +300,10 @@ either. A completed OpenAI Responses hosted web search marks later writes in
 the same turn as `untrusted`. Merely making search available does not. Other
 provider-native searches depend on what their integration reports.
 
+When a parent receives network-derived text from a subagent, its memory writes
+carry the same marker. This includes partial results after a timeout, pending
+results shown in the parent’s context, and completion reports in session history.
+
 A user message that starts a new run clears the previous run's marker.
 Retrying or steering an active run keeps its marker for later writes.
 Existing file trust records still apply.

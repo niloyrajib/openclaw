@@ -1,6 +1,20 @@
+import { RUNTIME_CONTEXT_CUSTOM_TYPE } from "@openclaw/llm-core/types";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 
 export const SYSTEM_UPDATE_MESSAGE_CUSTOM_TYPE = "openclaw.system-update";
+export const SUBAGENT_COMPLETION_CUSTOM_TYPE = "subagent-completion";
+
+export function isTaintedModelContext(value: unknown): boolean {
+  const message = asOptionalRecord(value);
+  return (
+    (message?.role === "custom" || message?.type === "custom_message") &&
+    message.excludeFromContext !== true &&
+    (message.customType === SUBAGENT_COMPLETION_CUSTOM_TYPE ||
+      message.customType === RUNTIME_CONTEXT_CUSTOM_TYPE ||
+      message.customType === SYSTEM_UPDATE_MESSAGE_CUSTOM_TYPE) &&
+    asOptionalRecord(message.details)?.turnTainted === true
+  );
+}
 
 /** Rebuilding the system prefix retires earlier prompt overrides, not runtime facts. */
 export function isSystemPromptUpdateBoundary(value: unknown): boolean {

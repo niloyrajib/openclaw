@@ -27,7 +27,10 @@ import {
   getLatestLiveSubagentRunByChildSessionKey,
   listSubagentRunsForRequester,
 } from "../registry/subagent-registry-read.js";
-import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+import type {
+  RequesterSettleWakeState,
+  SubagentRunRecord,
+} from "../registry/subagent-registry.types.js";
 import { observeSubagentRequesterDelivery } from "../registry/subagent-requester-delivery.js";
 import {
   buildRequesterSettleWakeIdentity,
@@ -70,6 +73,10 @@ import {
   waitForRequesterDescendants,
   type RequesterSettleWakeParams,
 } from "./subagent-announce.requester-settle-state.js";
+
+type RetainedWakeInput = NonNullable<RequesterSettleWakeState["privateInput"]> & {
+  turnTainted?: boolean;
+};
 
 /**
  * Arms the one requester continuation a settled batch owes. The continuation is a single
@@ -367,7 +374,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
     // While siblings still work, the requester may stay silent and wait for them.
     const requireVisibleReply = policy.requireVisibleReply && pendingMembers.length === 0;
     const preparedFindings = pauseNotice
-      ? { text: pauseNotice.acknowledgment, isCurrent: () => true }
+      ? { text: pauseNotice.acknowledgment, turnTainted: undefined, isCurrent: () => true }
       : await readChildCompletionFindings(completionRows.filter(needsRequesterSettleFindings));
     // Recheck owned descendants after loading findings and before dispatch.
     const currentDescendants = await readRequesterDescendants();
@@ -449,6 +456,9 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
     const directOrigin = resolveAnnounceOrigin(requesterEntry, requesterSessionOrigin);
     // The request hash covers raw input, before transcript hooks. Keep those exact bytes
     // in the wake owner; the accepted transcript may contain only the hook's projection.
+    const retainedInput: RetainedWakeInput | undefined =
+      state.privateInput?.runId === directIdempotencyKey ? state.privateInput : undefined;
+    const turnTainted = retainedInput?.turnTainted ?? preparedFindings.turnTainted === true;
     const wakeMessage = buildRequesterSettleWakeMessage({
       findings: preparedFindings.text,
       requireVisibleReply,
@@ -459,16 +469,16 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
       pendingMembers,
       completionChannel: directOrigin?.channel,
       requesterOrigin: directOrigin,
-      retainedMessage:
-        state.privateInput?.runId === directIdempotencyKey ? state.privateInput.message : undefined,
+      retainedMessage: retainedInput?.message,
     });
     const dispatchState = {
       ...state,
       privateInput: {
         runId: directIdempotencyKey,
         message: wakeMessage,
+        turnTainted,
         ...(!parentOnly ? { privateOnly: false as const } : {}),
-      },
+      } satisfies RetainedWakeInput,
     };
     const reservedInput = await reserveSubagentControllerSource(
       settledBatch[0]!,
@@ -575,6 +585,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
             requesterSessionKey,
             requesterAgentId,
             triggerMessage: wakeMessage,
+            turnTainted: turnTainted || undefined,
             subagentCompletions: pauseNotice ? undefined : settledCompletions(completionRows),
             requesterSessionOrigin,
             directOrigin,

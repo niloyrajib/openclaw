@@ -9,6 +9,7 @@ import { runWithoutOwnedSessionTranscriptWrites } from "../config/sessions/trans
 import { isGatewayWorkerApprovalMethod } from "../infra/approval-gateway-runtime-methods.js";
 import { getPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import type { PluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.types.js";
+import type { HostAgentTurnDispatchOptions } from "./agent-turn/internal-facade.types.js";
 import {
   hasPreparedGatewayDeviceAuthority,
   readGatewayDeviceRevocationGuard,
@@ -433,7 +434,8 @@ export { getInProcessGatewayRequestContext } from "../plugins/runtime/gateway-re
 export async function dispatchGatewayMethodInProcess<T>(
   method: string,
   params: Record<string, unknown>,
-  options?: DispatchGatewayMethodInProcessOptions,
+  options?: DispatchGatewayMethodInProcessOptions &
+    Pick<HostAgentTurnDispatchOptions, "turnTainted">,
 ): Promise<T> {
   if (method === "agent" || method === "agent.wait") {
     return await withInProcessGatewayDispatch(method, params, options, async (resolved) => {
@@ -449,36 +451,39 @@ export async function dispatchGatewayMethodInProcess<T>(
         client: resolved.client,
         isWebchatConnect: resolved.isWebchatConnect,
       });
-      return method === "agent"
-        ? await facade.dispatch<T>(params as AgentRunRequest, {
-            controllerInput: options?.controllerInput,
-            prepareDispatchCurrent: options?.prepareDispatchCurrent,
-            assertAdmissionCurrent: composeSessionSourceAssertion([
-              // The caller authorizes admission; accepted execution retains its own authority.
-              resolved.assertSourceCurrent,
-              resolved.assertInvocationCurrent,
-              captureExternalSessionCommitGuard(options?.sessionMutationCommitGuard),
-            ]),
-            privateCompletion: options?.privateCompletion,
-            replyExpectation: options?.replyExpectation,
-            settleWakeReplay: options?.settleWakeReplay,
-            subagentCompletions: options?.subagentCompletions,
-            cancelOnDeadline: options?.cancelOnDeadline,
-            expectFinal: options?.expectFinal,
-            onAccepted: options?.onAccepted,
-            onStartOwner: options?.onStartOwner,
-            onExecutionStarted: options?.onExecutionStarted,
-            onSignalAbort: options?.onSignalAbort,
-            signal: options?.signal,
-            timeoutMs: options?.timeoutMs,
-          })
-        : await facade.wait<T>(
-            params as AgentWaitParams,
-            options?.timeoutMs,
-            options?.signal,
-            options?.onSignalAbort,
-            options?.prepareDispatchCurrent,
-          );
+      if (method === "agent.wait") {
+        return await facade.wait<T>(
+          params as AgentWaitParams,
+          options?.timeoutMs,
+          options?.signal,
+          options?.onSignalAbort,
+          options?.prepareDispatchCurrent,
+        );
+      }
+      const dispatchOptions: HostAgentTurnDispatchOptions = {
+        controllerInput: options?.controllerInput,
+        prepareDispatchCurrent: options?.prepareDispatchCurrent,
+        assertAdmissionCurrent: composeSessionSourceAssertion([
+          // The caller authorizes admission; accepted execution retains its own authority.
+          resolved.assertSourceCurrent,
+          resolved.assertInvocationCurrent,
+          captureExternalSessionCommitGuard(options?.sessionMutationCommitGuard),
+        ]),
+        privateCompletion: options?.privateCompletion,
+        replyExpectation: options?.replyExpectation,
+        settleWakeReplay: options?.settleWakeReplay,
+        turnTainted: options?.turnTainted,
+        subagentCompletions: options?.subagentCompletions,
+        cancelOnDeadline: options?.cancelOnDeadline,
+        expectFinal: options?.expectFinal,
+        onAccepted: options?.onAccepted,
+        onStartOwner: options?.onStartOwner,
+        onExecutionStarted: options?.onExecutionStarted,
+        onSignalAbort: options?.onSignalAbort,
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      };
+      return await facade.dispatch<T>(params as AgentRunRequest, dispatchOptions);
     });
   }
   const response = await dispatchGatewayMethodInProcessRaw(method, params, options);

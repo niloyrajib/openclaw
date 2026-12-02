@@ -93,6 +93,27 @@ describe("exact-run announcement results", () => {
     };
   }
 
+  it.each([false, true])(
+    "preserves observed child provenance in prepared findings (%s)",
+    async (tainted) => {
+      const child = completedChild("Weather summary");
+      const final = assistant(child.runId, "Weather summary");
+      installTranscript([
+        {
+          ...final,
+          message: {
+            ...final.message,
+            __openclaw: { runId: child.runId, ...(tainted ? { turnTainted: true } : {}) },
+          },
+        },
+      ]);
+
+      const result = await readResult(child);
+      expect(result.text).toBe("Weather summary");
+      expect(result.turnTainted === true).toBe(tainted);
+    },
+  );
+
   afterEach(() => {
     testing.setDepsForTest();
     published.clear();

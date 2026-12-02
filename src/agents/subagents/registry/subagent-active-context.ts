@@ -7,7 +7,10 @@ import {
   resolveInternalSessionKey,
   resolveMainSessionAlias,
 } from "../../tools/sessions-helpers.js";
-import { resolveSubagentCompletionResultText } from "../completion/subagent-completion-result.js";
+import {
+  resolveSubagentCompletionResult,
+  type SubagentOutput,
+} from "../completion/subagent-completion-result.js";
 import { isSubagentRunVisibleToSession } from "./subagent-control-scope.js";
 import { isSubagentDeliveryWithheld } from "./subagent-delivery-state.js";
 import { subagentWorkerOutcomeStatus } from "./subagent-lifecycle-events.js";
@@ -61,9 +64,10 @@ function hasOutstandingCompletion(entry: SubagentRunRecord): boolean {
   );
 }
 
-function formatPendingResult(entry: SubagentRunRecord): string {
-  const result = resolveSubagentCompletionResultText(entry) ?? "";
-  return [
+function formatPendingResult(entry: SubagentRunRecord): SubagentOutput {
+  const result = resolveSubagentCompletionResult(entry);
+  const text = result?.text ?? "";
+  const line = [
     "-",
     `run_json=${quotePromptData(entry.runId)};`,
     `session_json=${quotePromptData(entry.childSessionKey)};`,
@@ -71,9 +75,10 @@ function formatPendingResult(entry: SubagentRunRecord): string {
     `delivery=${entry.delivery?.status ?? "pending"};`,
     `requester_continuation=${entry.requesterSettleWake ? "pending" : "none"};`,
     `task_json=${quotePromptData(truncateUtf16Safe(entry.task, 96))};`,
-    `result_json=${sanitizeForPromptLiteral(JSON.stringify(truncateUtf16Safe(result, PENDING_RESULT_MAX_CHARS)))};`,
-    `result_truncated=${result.length > PENDING_RESULT_MAX_CHARS}`,
+    `result_json=${sanitizeForPromptLiteral(JSON.stringify(truncateUtf16Safe(text, PENDING_RESULT_MAX_CHARS)))};`,
+    `result_truncated=${text.length > PENDING_RESULT_MAX_CHARS}`,
   ].join(" ");
+  return { text: line, turnTainted: text ? result?.turnTainted : undefined };
 }
 
 /** Builds a bounded, deterministic snapshot without repeating system instructions. */
@@ -83,7 +88,7 @@ export async function buildActiveSubagentRuntimeContext(params: {
   controllerAgentId?: string;
   runId?: string;
   includeSpawnContext?: boolean;
-}): Promise<string | undefined> {
+}): Promise<SubagentOutput | undefined> {
   const rawControllerSessionKey = params.controllerSessionKey?.trim();
   if (!rawControllerSessionKey) {
     return undefined;
@@ -208,16 +213,20 @@ export async function buildActiveSubagentRuntimeContext(params: {
           ...recentForPrompt.map(formatEntry),
         ]);
       }
-      if (pending.length > 0) {
+      const shownResults = pending.slice(0, PENDING_RESULT_MAX_ENTRIES).map(formatPendingResult);
+      if (shownResults.length > 0) {
         sections.push([
           PENDING_HEADING,
-          ...pending.slice(0, PENDING_RESULT_MAX_ENTRIES).map(formatPendingResult),
+          ...shownResults.map((result) => result.text),
           ...(pending.length > PENDING_RESULT_MAX_ENTRIES
             ? [`- additional_results=${pending.length - PENDING_RESULT_MAX_ENTRIES}`]
             : []),
         ]);
       }
-      return sections.map((lines) => lines.join("\n")).join("\n\n");
+      return {
+        text: sections.map((lines) => lines.join("\n")).join("\n\n"),
+        turnTainted: shownResults.some((result) => result.turnTainted) || undefined,
+      };
     },
   );
 }

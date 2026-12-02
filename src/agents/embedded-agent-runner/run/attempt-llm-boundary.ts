@@ -51,10 +51,12 @@ import {
 const runtimeContextDetailsSchema = z.object({
   source: z.literal("openclaw-runtime-context"),
   runtimeContextCarrier: z.literal(true),
+  turnTainted: z.literal(true).optional(),
   fragments: z.array(
     z.object({
       kind: z.enum(["runtime-instruction", "conversation-data", "heartbeat-outcome"]),
       text: z.string(),
+      turnTainted: z.literal(true).optional(),
     }),
   ),
 });

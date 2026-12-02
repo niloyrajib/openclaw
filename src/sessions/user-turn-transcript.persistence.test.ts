@@ -197,7 +197,11 @@ describe("persistUserTurnTranscript", () => {
     };
     const recorder = makeRecorder({ input, updateMode: "none" });
     const prepared = recorder.message!;
-    prepared["__openclaw"] = { ...prepared["__openclaw"], chatRequestIdentity: "original-request" };
+    prepared["__openclaw"] = {
+      ...prepared["__openclaw"],
+      chatRequestIdentity: "original-request",
+      turnTainted: true,
+    };
     const runtime = restorePreparedUserTurnOperationalMetaForRuntime({
       preparedMessage: prepared,
       runtimeMessage: {
@@ -206,6 +210,7 @@ describe("persistUserTurnTranscript", () => {
         __openclaw: {
           ...prepared["__openclaw"],
           chatRequestIdentity: "forged-request",
+          turnTainted: false,
           requesterOrigin: { sessionKey: "agent:main:forged", operatorProfileId: "forged" },
         },
       },
@@ -213,6 +218,7 @@ describe("persistUserTurnTranscript", () => {
     expect(stripEnvelopeFromMessages([runtime])[0]).toMatchObject({ content: "[redacted]" });
     expect(runtime).not.toHaveProperty("__openclaw.workContext");
     const operational = {
+      turnTainted: true,
       chatRequestIdentity: "original-request",
       requesterOrigin: input.requesterOrigin,
     };
@@ -225,6 +231,7 @@ describe("persistUserTurnTranscript", () => {
       runtimeMessage: runtime,
       preparedMessage: { ...prepared, __openclaw: {} },
     });
+    expect(unprepared).not.toHaveProperty("__openclaw.turnTainted");
     expect(unprepared).not.toHaveProperty("__openclaw.requesterOrigin");
     expect(unprepared).not.toHaveProperty("__openclaw.chatRequestIdentity");
     recorder.replaceTextBeforePersistence?.("approved continuation");

@@ -35,6 +35,7 @@ import {
 import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
 import { readUserTurnRequesterOrigin } from "../../sessions/user-turn-transcript-admission.js";
 import {
+  buildPersistedUserTurnMessage,
   createUserTurnTranscriptRecorder,
   resolvePersistedUserTurnText,
 } from "../../sessions/user-turn-transcript.js";
@@ -350,6 +351,9 @@ export async function executePreparedReplyRun(
     (userTurnInput
       ? createUserTurnTranscriptRecorder({
           input: userTurnInput,
+          message: state.restartInputTainted
+            ? buildPersistedUserTurnMessage(userTurnInput, true)
+            : undefined,
           // This recorder is made after the channel input's session initialization.
           inputAlreadyAccepted: true,
           // An unstarted occurrence may be re-admitted after a policy publication.

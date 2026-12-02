@@ -20,7 +20,10 @@ import {
   buildAgentInternalEventContext,
   resolveInternalEventPromptBody,
 } from "../../internal-events.js";
-import type { RuntimeContextFragment } from "../../internal-runtime-context.js";
+import type {
+  HostRuntimeContextFragment,
+  RuntimeContextFragment,
+} from "../../internal-runtime-context.js";
 import { buildRuntimeFactsContext } from "../../runtime-facts-prompt.js";
 import type { AgentMessage } from "../../runtime/index.js";
 import type { AgentSession, SessionManager } from "../../sessions/index.js";
@@ -56,6 +59,7 @@ import {
 } from "./attempt-prompt-helpers.js";
 import { applyResolvedToolPromptFinalizer } from "./attempt-prompt-support.js";
 import { composeSystemPromptWithHookContext } from "./attempt-thread-helpers.js";
+import type { EmbeddedRunAttemptWithRunTaint } from "./internal-params.js";
 import { buildMcpDiagnosticPromptFragments } from "./mcp-diagnostic-prompt.js";
 import {
   buildRuntimeContextCustomMessage,
@@ -357,7 +361,7 @@ export async function prepareEmbeddedAttemptPromptAssembly(input: {
 }
 
 type PromptContextAttempt = Pick<
-  EmbeddedRunAttemptParams,
+  EmbeddedRunAttemptWithRunTaint,
   | "config"
   | "contextTokenBudget"
   | "currentInboundContext"
@@ -372,6 +376,7 @@ type PromptContextAttempt = Pick<
   | "skipPreparedUserTurnMessage"
   | "userTurnTranscriptRecorder"
   | "operation"
+  | "runTaint"
 > & { runId?: string };
 
 type PromptAssemblyContext = {
@@ -503,6 +508,7 @@ export async function prepareEmbeddedAttemptPromptContext(input: {
     input.isRawModelRun || attempt.operation === "settled-tool-finalization"
       ? []
       : await buildRuntimeFactsContext({
+          runTaint: attempt.runTaint,
           capabilityToolNames: input.capabilityToolNames,
           executionHost: input.executionHost,
           cfg: attempt.config ?? {},
@@ -534,7 +540,11 @@ export async function prepareEmbeddedAttemptPromptContext(input: {
         .filter((text): text is string => Boolean(text?.trim()))
         .map((text) => ({ kind: "runtime-instruction", text }))
     : [];
-  const contextFragments = [...fragments, ...runtimeFacts, ...fallbackHookFragments];
+  const contextFragments: HostRuntimeContextFragment[] = [
+    ...fragments,
+    ...runtimeFacts,
+    ...fallbackHookFragments,
+  ];
   const runtimeContextForHook = joinPresentTextSegments(
     contextFragments.map((fragment) => fragment.text),
   );
@@ -546,6 +556,7 @@ export async function prepareEmbeddedAttemptPromptContext(input: {
           true,
           "append",
           escapedProjection || input.inHistorySystemUpdates ? contextFragments : undefined,
+          contextFragments.some((fragment) => fragment.turnTainted),
         )
       : buildRuntimeContextCustomMessage(
           runtimeContextForHook,

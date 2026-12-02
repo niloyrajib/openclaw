@@ -579,9 +579,32 @@ export async function prepareReplyRunAdmission(context: PreparedReplyRunContext)
   }
   await traceRunPhase("reply.drain_system_events", () => drainSystemEventBlocks());
   const promptBodies = await rebuildPromptBodies();
+  const provenance = params.ctx.InputProvenance ?? params.sessionCtx.InputProvenance;
+  let restartInputTainted = false;
+  if (
+    opts?.internalEventExecution &&
+    !opts.userTurnTranscriptRecorder &&
+    provenance?.kind === "internal_system" &&
+    provenance.sourceTool === "restart"
+  ) {
+    // Read the interrupted turn before admitting the synthetic restart input as a user boundary.
+    const { readSessionLogSnapshot } = await import("./agent-runner-memory-transcript-context.js");
+    const interrupted = await readSessionLogSnapshot({
+      agentId,
+      sessionId: preparedSessionState.sessionId,
+      sessionKey,
+      storePath,
+      includeByteSize: false,
+      includeUsage: false,
+      includeTurnTaint: true,
+      abortSignal: opts.abortSignal,
+    });
+    restartInputTainted = interrupted.turnTainted === true;
+  }
 
   return {
     kind: "ready",
+    restartInputTainted,
     context,
     resolvedThinkLevel,
     thinkLevelOverride,

@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
+import * as accounting from "./agent-runner-memory-transcript-context.js";
 import { runPreparedReply } from "./get-reply-run.js";
 import "./get-reply-run.runtime-mocks.test-support.js";
 import {
@@ -52,3 +53,32 @@ it("keeps turns without a provider message ID on fresh-input custody", async () 
   expect(recorderParams()).toBeDefined();
   expect(recorderParams()?.reclaimCancelledSourceTurn).toBeUndefined();
 });
+
+it.each(["restart", "device"] as const)(
+  "carries the interrupted turn's taint into the admitted %s event only for restart",
+  async (sourceTool) => {
+    using _ = vi
+      .spyOn(accounting, "readSessionLogSnapshot")
+      .mockResolvedValue({ turnTainted: true });
+    const input = createPreparedReplyTurn("Continue", {
+      ...createProviderSurface("webchat"),
+      InputProvenance: { kind: "internal_system", sourceTool },
+    });
+    let received: boolean | undefined;
+    await runPreparedReply(
+      baseParams({
+        ...input,
+        opts: {
+          internalEventExecution: {
+            onStarted: vi.fn(),
+            onTerminal: vi.fn(),
+            prepareInput: async (recorder) => {
+              received = recorder.message?.["__openclaw"]?.turnTainted === true;
+            },
+          },
+        },
+      }),
+    );
+    expect(received).toBe(sourceTool === "restart");
+  },
+);

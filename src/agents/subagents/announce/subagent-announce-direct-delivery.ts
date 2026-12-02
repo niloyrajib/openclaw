@@ -414,6 +414,7 @@ async function sendSubagentAnnounceDirectlyBound(
       directAnnounceResponse = await runAnnounceAgentCall({
         agentToolCaller: readRetainedRequesterToolCaller(),
         agentParams: directAgentParams,
+        turnTainted: params.turnTainted,
         subagentCompletions: params.subagentCompletions,
         controllerInput: params.controllerInput,
         replyExpectation: inputReplyExpectation,

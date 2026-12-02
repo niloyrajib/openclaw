@@ -201,6 +201,7 @@ export const finalizeSubagentCleanup = async (
       draft.wakeOnDescendantSettle = undefined;
       const completion = ensureCompletionState(draft);
       completion.fallbackResultText = undefined;
+      completion.fallbackResultTurnTainted = undefined;
       completion.fallbackCapturedAt = undefined;
     };
     if (action === "delivered") {

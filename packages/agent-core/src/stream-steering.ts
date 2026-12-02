@@ -1,5 +1,6 @@
 import type { StreamOptions, UserMessage } from "@openclaw/llm-core";
 import { getInternalSteeringQueueObserver } from "./internal-hooks.js";
+import { observeModelContextTaint, type RunTaint } from "./turn-taint.js";
 import type { AgentLoopConfig } from "./types.js";
 
 /** Forward queued input while its normal transcript owner retains commit ordering. */
@@ -7,6 +8,7 @@ export function createStreamSteering(
   config: AgentLoopConfig,
   signal: AbortSignal | undefined,
   convertSteering: AgentLoopConfig["convertToLlm"],
+  contextTaint?: RunTaint,
 ) {
   const observer = getInternalSteeringQueueObserver(config.getSteeringMessages);
   let open = true;
@@ -70,6 +72,8 @@ export function createStreamSteering(
           if (!(await control.steer(userMessages))) {
             release();
             stop();
+          } else if (contextTaint) {
+            observeModelContextTaint(contextTaint, userMessages);
           }
         })
         .catch((error: unknown) => {

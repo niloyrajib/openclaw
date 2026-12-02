@@ -9,7 +9,8 @@ import type {
 } from "./subagent-registry-read.types.js";
 import type {
   RequesterSettleWakeState,
-  SubagentCompletionState,
+  SubagentCompletionWithProvenance,
+  SubagentRunWithResultProvenance,
   SubagentRunMaintenanceRecord,
   SubagentRunRecord,
 } from "./subagent-registry.types.js";
@@ -127,7 +128,9 @@ export function projectSubagentRunForMaintenance(
   };
 }
 
-export function normalizeSubagentRunState(entry: SubagentRunRecord): SubagentRunRecord {
+export function normalizeSubagentRunState(
+  entry: SubagentRunWithResultProvenance,
+): SubagentRunWithResultProvenance {
   entry.taskRunId = normalizeOptionalString(entry.taskRunId);
   const requesterTurnRunId = normalizeOptionalString(entry.requesterTurnRunId);
   entry.requesterTurnRunId = requesterTurnRunId;
@@ -211,7 +214,9 @@ export function normalizeSubagentRunState(entry: SubagentRunRecord): SubagentRun
   return entry;
 }
 
-export function ensureCompletionState(entry: SubagentRunRecord): SubagentCompletionState {
+export function ensureCompletionState(
+  entry: SubagentRunWithResultProvenance,
+): SubagentCompletionWithProvenance {
   entry.completion ??= {
     required: entry.expectsCompletionMessage === true,
   };

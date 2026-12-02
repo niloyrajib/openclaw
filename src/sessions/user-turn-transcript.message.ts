@@ -253,12 +253,18 @@ export function projectRecordedModelPrompt(
   return projected;
 }
 
-export function buildPersistedUserTurnMessage(params: UserTurnInput): PersistedUserTurnMessage {
+export function buildPersistedUserTurnMessage(
+  params: UserTurnInput,
+  turnTainted = false,
+): PersistedUserTurnMessage {
   const normalizedMedia = (params.media ?? []).map(normalizeStructuredMediaEntryForTranscript);
   const text = params.text ?? "";
   // Keep stored content bare: normalizeMessagesForLlmBoundary stamps current and
   // historical turns alike from their own timestamp (#3658).
   const openClawMeta = buildPersistedUserTurnMetadata(params, normalizedMedia);
+  if (turnTainted) {
+    openClawMeta.turnTainted = true;
+  }
   const message: PersistedUserTurnMessage = {
     role: "user",
     ...(params.display === false ? { display: false } : {}),

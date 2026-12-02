@@ -428,7 +428,7 @@ describe("native completion final-effect authority", () => {
           vi.spyOn(userTurnTranscript, "createUserTurnTranscriptRecorder").mockImplementation(
             (params) => {
               const recorder = createRecorder(params);
-              if (params.input?.idempotencyKey === `${completion.idempotencyKey}:active-wake`) {
+              if (recorder.message?.idempotencyKey === `${completion.idempotencyKey}:active-wake`) {
                 const resolve = recorder.resolveMessage.bind(recorder);
                 recorder.resolveMessage = async (...args) => {
                   entered.resolve();

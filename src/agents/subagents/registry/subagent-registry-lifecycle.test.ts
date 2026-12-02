@@ -86,6 +86,7 @@ import {
   registerNativeCompletionAuthorityTest,
 } from "./subagent-registry-lifecycle-completion.test-support.js";
 import {
+  createCaptureFixture,
   createLifecycleControllerFixture,
   createRunEntry,
   readLifecycleRun,
@@ -404,14 +405,6 @@ function settleRequesterTurn(
   });
 }
 
-function createCaptureFixture(entry = createRunEntry()) {
-  const captured = createDeferredCore<string>();
-  const captureSubagentCompletionReply = vi.fn(() => captured.promise);
-  const runs = new Map([[entry.runId, entry]]);
-  const controller = createLifecycleController({ entry, runs, captureSubagentCompletionReply });
-  return { entry, runs, captured, captureSubagentCompletionReply, controller };
-}
-
 describe("subagent registry lifecycle hardening", () => {
   const childSessionIdentity = {
     sessionId: "child-session-id",
@@ -537,7 +530,9 @@ describe("subagent registry lifecycle hardening", () => {
     "rejects stale transcript text for required $status completion",
     async ({ status, error }) => {
       const entry = createRunEntry({ expectsCompletionMessage: true });
-      const captureSubagentCompletionReply = vi.fn(async () => "stale transcript reply");
+      const captureSubagentCompletionReply = vi.fn(async () => ({
+        text: "stale transcript reply",
+      }));
       const controller = createLifecycleController({ entry, captureSubagentCompletionReply });
 
       await completeRun(controller, entry, {
@@ -578,7 +573,9 @@ describe("subagent registry lifecycle hardening", () => {
     "persists $terminalReply.disposition producer evidence without transcript inference",
     async ({ terminalReply, resultText }) => {
       const entry = createRunEntry({ expectsCompletionMessage: true });
-      const captureSubagentCompletionReply = vi.fn(async () => "stale transcript reply");
+      const captureSubagentCompletionReply = vi.fn(async () => ({
+        text: "stale transcript reply",
+      }));
       const runSubagentAnnounceFlow = vi.fn(async () => "delivered" as const);
       const maybeWakeRequesterAfterAllChildrenSettled = vi.fn(async () => false);
       const controller = createLifecycleController({
@@ -1263,39 +1260,6 @@ describe("subagent registry lifecycle hardening", () => {
     expect(readLifecycleRun(entry)).toEqual(original);
   });
 
-  it("keeps provider success canonical while a killed callback waits behind capture", async () => {
-    const { entry, controller, captured, captureSubagentCompletionReply } = createCaptureFixture(
-      createRunEntry({
-        expectsCompletionMessage: false,
-        execution: {
-          status: "running",
-          transcriptTarget: {
-            agentId: "main",
-            sessionId: "session-id",
-            sessionKey: "agent:main:subagent:child",
-            storePath: "/tmp/openclaw-agent.sqlite",
-          },
-        },
-      }),
-    );
-    const success = completeRun(controller, entry, { terminalReply: undefined });
-    await waitForLifecycleState(() =>
-      expect(captureSubagentCompletionReply).toHaveBeenCalledOnce(),
-    );
-    const competing = controller.completeSubagentRun(
-      makeKilledSubagentCompletion(entry, { endedAt: 4_001 }),
-    );
-    const reply = "Canonical final reply.";
-    captured.resolve(reply);
-    await Promise.all([success, competing]);
-
-    expect(readLifecycleRun(entry)).toMatchObject({
-      endedReason: SUBAGENT_ENDED_REASON_COMPLETE,
-      execution: { endedAt: 4_000, outcome: { status: "ok" } },
-      completion: { resultText: reply },
-    });
-  });
-
   it("keeps an already-paused legacy yield idempotent", () => {
     const entry = createRunEntry({ childSessionIdentity: undefined });
     expect(markSubagentRunPausedAfterYield({ entry, endedAt: 4_000 })).toBe(true);
@@ -1330,7 +1294,7 @@ describe("subagent registry lifecycle hardening", () => {
       const text = suppressAnnounceReason
         ? "final completion reply"
         : "Partial result before timeout.";
-      const captureSubagentCompletionReply = vi.fn(async () => text);
+      const captureSubagentCompletionReply = vi.fn(async () => ({ text }));
       const controller = createLifecycleController({ entry, captureSubagentCompletionReply });
       await controller.completeSubagentRun(
         makeKilledSubagentCompletion(entry, {
@@ -1363,11 +1327,11 @@ describe("subagent registry lifecycle hardening", () => {
     const entered = createDeferredCore();
     const release = createDeferredCore();
     const captureSubagentCompletionReply = vi
-      .fn(async () => "Partial result at deadline.")
+      .fn(async () => ({ text: "Partial result at deadline." }))
       .mockImplementationOnce(async () => {
         entered.resolve();
         await release.promise;
-        return "Earlier unbounded result.";
+        return { text: "Earlier unbounded result." };
       });
     const controller = createLifecycleController({ entry, captureSubagentCompletionReply });
     using warn = vi.spyOn(subagentRegistryLog, "warn").mockImplementation(() => {});
@@ -1412,7 +1376,7 @@ describe("subagent registry lifecycle hardening", () => {
         expectsCompletionMessage: true,
         suppressAnnounceReason: "killed",
       });
-      const captureSubagentCompletionReply = vi.fn(async () => text);
+      const captureSubagentCompletionReply = vi.fn(async () => ({ text }));
       const controller = createLifecycleController({ entry, captureSubagentCompletionReply });
       await controller.completeSubagentRun(makeKilledSubagentCompletion(entry));
       expect(readLifecycleRun(entry).completion).toMatchObject({ resultText: null });
@@ -1523,7 +1487,7 @@ describe("subagent registry lifecycle hardening", () => {
         entry,
         runs,
         runSubagentAnnounceFlow,
-        captureSubagentCompletionReply: vi.fn(async () => "premature terminal reply"),
+        captureSubagentCompletionReply: vi.fn(async () => ({ text: "premature terminal reply" })),
       });
 
       const joinCleanup = observeRootWork();
@@ -1741,6 +1705,7 @@ describe("subagent registry lifecycle hardening", () => {
 
   it("discards completion capture when an authoritative yield arrives during the await", async () => {
     const { entry, controller, captured, captureSubagentCompletionReply } = createCaptureFixture(
+      createLifecycleController,
       createRunEntry({ expectsCompletionMessage: false }),
     );
 
@@ -1754,7 +1719,7 @@ describe("subagent registry lifecycle hardening", () => {
     await mutateLifecycleRun(entry, (draft) => {
       expect(markSubagentRunPausedAfterYield({ entry: draft, endedAt: 4_001 })).toBe(true);
     });
-    captured.resolve("stale pre-yield reply");
+    captured.resolve({ text: "stale pre-yield reply" });
     await completion;
 
     expect(readLifecycleRun(entry)).toMatchObject({
@@ -1783,7 +1748,7 @@ describe("subagent registry lifecycle hardening", () => {
     const controller = createLifecycleController({
       entry,
       runSubagentAnnounceFlow,
-      captureSubagentCompletionReply: vi.fn(async () => "Canonical success."),
+      captureSubagentCompletionReply: vi.fn(async () => ({ text: "Canonical success." })),
     });
 
     const killed = controller.completeSubagentRun(
@@ -1980,6 +1945,7 @@ describe("subagent registry lifecycle hardening", () => {
 
   it("keeps cancellation that becomes durable during completion capture", async () => {
     const { entry, controller, captured, captureSubagentCompletionReply } = createCaptureFixture(
+      createLifecycleController,
       makeProvisionalKilledRunEntry(),
     );
 
@@ -2000,7 +1966,7 @@ describe("subagent registry lifecycle hardening", () => {
     await mutateLifecycleRun(entry, (draft) => {
       draft.killReconciliation!.taskCancellationAccepted = true;
     });
-    captured.resolve("late success");
+    captured.resolve({ text: "late success" });
     await completion;
 
     expect(readLifecycleRun(entry)).toMatchObject({
@@ -2139,7 +2105,7 @@ describe("subagent registry lifecycle hardening", () => {
   it("discards completion capture when a newer session generation takes ownership", async () => {
     const entry = createRunEntry();
     const runs = new Map([[entry.runId, entry]]);
-    const captured = createDeferredCore<string>();
+    const captured = createDeferredCore<{ text: string; turnTainted?: true }>();
     const captureStarted = createDeferredCore();
     const captureSubagentCompletionReply = vi.fn(() => {
       captureStarted.resolve();
@@ -2167,7 +2133,7 @@ describe("subagent registry lifecycle hardening", () => {
     expect(captureSubagentCompletionReply).toHaveBeenCalled();
     const newer = createRunEntry({ runId: "run-2", createdAt: 5_000, startedAt: 5_000 });
     runs.set(newer.runId, newer);
-    captured.resolve("new generation result");
+    captured.resolve({ text: "new generation result" });
     await completion;
 
     expect(runs.has(entry.runId)).toBe(false);
@@ -2315,7 +2281,7 @@ describe("subagent registry lifecycle hardening", () => {
     const controller = createLifecycleController({
       entry,
       runSubagentAnnounceFlow,
-      captureSubagentCompletionReply: vi.fn(async () => "raw collector result"),
+      captureSubagentCompletionReply: vi.fn(async () => ({ text: "raw collector result" })),
     });
 
     await expect(
@@ -2356,7 +2322,7 @@ describe("subagent registry lifecycle hardening", () => {
       entry,
       runs,
       notifyContextEngineSubagentEnded,
-      captureSubagentCompletionReply: vi.fn(async () => "raw collector result"),
+      captureSubagentCompletionReply: vi.fn(async () => ({ text: "raw collector result" })),
     });
 
     await completeRun(controller, entry, { triggerCleanup: true, terminalReply: undefined });
@@ -2422,13 +2388,14 @@ describe("subagent registry lifecycle hardening", () => {
       }
       const controller = createLifecycleController({
         entry,
-        captureSubagentCompletionReply: vi.fn(async () =>
-          scenario === "tool-only success"
-            ? ""
-            : scenario === "missing output"
-              ? "raw collector result"
-              : "final completion reply",
-        ),
+        captureSubagentCompletionReply: vi.fn(async () => ({
+          text:
+            scenario === "tool-only success"
+              ? ""
+              : scenario === "missing output"
+                ? "raw collector result"
+                : "final completion reply",
+        })),
       });
       await completeRun(controller, entry, {
         triggerCleanup: true,

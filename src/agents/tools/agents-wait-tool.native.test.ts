@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { getInternalToolResultContentSource } from "../../../packages/agent-core/src/internal-hooks.js";
 import { createDeferred } from "../../../test/helpers/promise.js";
 import type { NativeSubagentRuntime } from "../../plugins/runtime/types-native-subagent.js";
 import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
@@ -12,6 +13,7 @@ import { persistRegistryFixture } from "../subagents/registry/subagent-registry-
 import {
   createAgentsWaitTool,
   readNativeSubagentCollection,
+  waitForCollectorCompletion,
   withNativeSubagentCollectorOwner,
 } from "./agents-wait-tool.js";
 import { collectorRun } from "./agents-wait-tool.test-support.js";
@@ -114,6 +116,41 @@ describe("native collector requester ownership", () => {
 });
 
 describe("agents_wait collection receipts", () => {
+  it.each([false, true])(
+    "returns a collector’s observed source to the tool and host bridge (%s)",
+    async (tainted) => {
+      await withRegistry(async () => {
+        const child = collectorRun("source", key, { status: "done" });
+        child.delivery = { status: "not_required" };
+        child.completion = {
+          required: false,
+          terminalReply: {
+            disposition: "visible",
+            text: "Weather summary",
+            ...(tainted ? { turnTainted: true } : {}),
+          },
+        };
+        persistRegistryFixture(new Map([[child.runId, child]]));
+        const direct = await createAgentsWaitTool({
+          agentSessionKey: key,
+          agentId: "main",
+        }).execute("collect", {
+          ids: [child.runId],
+          timeoutSeconds: 0,
+        });
+        const joined = await waitForCollectorCompletion({
+          runId: child.runId,
+          currentSessionKeys: new Set([key]),
+          currentAgentId: "main",
+        });
+        expect(joined.result).toBe("Weather summary");
+        for (const result of [direct, joined]) {
+          expect(getInternalToolResultContentSource(result)).toBe(tainted ? "network" : undefined);
+        }
+      });
+    },
+  );
+
   it("settles done collection on the admitted run's receipts for every harness", async () => {
     await withOpenClawTestState(
       {

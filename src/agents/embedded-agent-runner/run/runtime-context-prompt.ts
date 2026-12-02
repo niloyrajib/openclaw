@@ -26,6 +26,7 @@ import {
   RUNTIME_EVENT_USER_PROMPT,
   projectRuntimeContextFragments,
   type CurrentInboundPromptContext,
+  type HostRuntimeContextFragment,
   type RuntimeContextFragment,
 } from "../../internal-runtime-context.js";
 import type { AgentMessage } from "../../runtime/index.js";
@@ -47,7 +48,7 @@ export type RuntimeContextCustomMessage = {
   customType: string;
   content: string;
   display: false;
-  details:
+  details: { turnTainted?: true } & (
     | {
         source: "openclaw-runtime-context";
         runtimeContextCarrier: true;
@@ -59,7 +60,8 @@ export type RuntimeContextCustomMessage = {
         replay?: "append";
         fragments?: never;
         dataRanges?: RuntimeContextDataRange[];
-      };
+      }
+  );
   timestamp: number;
 };
 
@@ -211,7 +213,7 @@ export function applyRuntimeContextCarrierRetention(
 
 export function buildRuntimeContextCustomMessage(
   runtimeContext: string | undefined,
-  fragments?: RuntimeContextFragment[],
+  fragments?: HostRuntimeContextFragment[],
   inHistorySystemUpdates = false,
 ): RuntimeContextCustomMessage | undefined {
   const trimmedRuntimeContext = runtimeContext?.trim();
@@ -231,6 +233,7 @@ export function buildRuntimeContextCustomMessage(
     source: "openclaw-runtime-context",
     runtimeContextCarrier: true,
     ...(fragments?.length ? { fragments } : {}),
+    ...(fragments?.some((fragment) => fragment.turnTainted) ? { turnTainted: true } : {}),
   });
 }
 
@@ -239,7 +242,8 @@ export function buildSystemUpdateMessage(
   kind: "prompt-update" | "runtime-context",
   turnScoped: boolean,
   replay?: "append",
-  fragments?: RuntimeContextFragment[],
+  fragments?: HostRuntimeContextFragment[],
+  turnTainted = fragments?.some((fragment) => fragment.turnTainted),
 ): RuntimeContextCustomMessage {
   const dataRanges: RuntimeContextDataRange[] = [];
   const rendered =
@@ -251,12 +255,14 @@ export function buildSystemUpdateMessage(
     turnScoped,
     ...(replay ? { replay } : {}),
     ...(dataRanges.length ? { dataRanges } : {}),
+    ...(turnTainted ? { turnTainted: true } : {}),
   });
 }
 
 const systemUpdateDetailsSchema = z.object({
   kind: z.enum(["prompt-update", "runtime-context"]),
   turnScoped: z.boolean(),
+  turnTainted: z.literal(true).optional(),
   dataRanges: z
     .array(z.object({ start: z.int().nonnegative(), end: z.int().positive() }))
     .optional(),
@@ -279,15 +285,21 @@ export function projectSystemUpdateMessage(
     return {
       ...message,
       customType: OPENCLAW_RUNTIME_CONTEXT_CUSTOM_TYPE,
-      details: { source: "openclaw-runtime-context", runtimeContextCarrier: true },
+      details: {
+        source: "openclaw-runtime-context",
+        runtimeContextCarrier: true,
+        ...(details.data.turnTainted ? { turnTainted: true } : {}),
+      },
     };
   }
   const projected: UserMessage & {
+    __openclaw?: { turnTainted: true };
     [PROJECTED_PROMPT_UPDATE]?: true;
   } = {
     role: "user",
     content: message.content,
     timestamp: message.timestamp,
+    ...(details.data.turnTainted ? { __openclaw: { turnTainted: true } } : {}),
   };
   if (inHistorySystemUpdates) {
     projected.operatorMessage = { turnScoped };

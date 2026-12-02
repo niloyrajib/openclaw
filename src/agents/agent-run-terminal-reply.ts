@@ -11,7 +11,10 @@ import { stripMixedSilentReplyTokens } from "../auto-reply/reply/mixed-silent-re
 import { readTaggedReplyControl } from "../auto-reply/reply/tagged-reply-control.js";
 import { isSilentReplyText } from "../auto-reply/tokens.js";
 import { normalizeAgentRunRouteChange } from "./agent-run-terminal-receipt.js";
-import type { AgentRunTerminalReplySnapshot } from "./agent-run-terminal-reply.types.js";
+import type {
+  AgentRunTerminalReplySnapshot,
+  ObservedAgentRunTerminalReply,
+} from "./agent-run-terminal-reply.types.js";
 
 const AGENT_RUN_TERMINAL_REPLY_MAX_CHARS = 4_096;
 
@@ -22,7 +25,10 @@ function isMessageToolNotCalledTerminalReply(
 }
 
 /** Sanitizes and caps known-visible text without classifying silence. */
-export function sanitizeAgentRunTerminalReply(rawText: string): AgentRunTerminalReplySnapshot {
+export function sanitizeAgentRunTerminalReply(
+  rawText: string,
+  turnTainted = false,
+): ObservedAgentRunTerminalReply {
   const visibleText = stripInternalMetadataForDisplay(rawText).trim();
   const text = truncateWithMarker(visibleText, AGENT_RUN_TERMINAL_REPLY_MAX_CHARS, {
     marker: "…",
@@ -33,7 +39,11 @@ export function sanitizeAgentRunTerminalReply(rawText: string): AgentRunTerminal
     return { disposition: "empty" };
   }
   // Retained previews must not pin the full reply through a sliced/concatenated string.
-  return { disposition: "visible", text: Buffer.from(text, "utf16le").toString("utf16le") };
+  return {
+    disposition: "visible",
+    text: Buffer.from(text, "utf16le").toString("utf16le"),
+    ...(turnTainted ? { turnTainted: true } : {}),
+  };
 }
 
 export type PreparedAgentRunTerminalReply = {
@@ -101,7 +111,7 @@ export function prepareAgentRunTerminalReply(params: {
 /** Normalizes lifecycle/RPC evidence without allowing raw or unbounded text through. */
 export function normalizeAgentRunTerminalReplySnapshot(
   value: unknown,
-): AgentRunTerminalReplySnapshot | undefined {
+): ObservedAgentRunTerminalReply | undefined {
   if (!isRecord(value)) {
     return undefined;
   }
@@ -122,7 +132,7 @@ export function normalizeAgentRunTerminalReplySnapshot(
   if (typeof rawText !== "string") {
     return undefined;
   }
-  const snapshot = sanitizeAgentRunTerminalReply(rawText);
+  const snapshot = sanitizeAgentRunTerminalReply(rawText, value.turnTainted === true);
   if (snapshot.disposition === "visible") {
     const modelRouteChange = normalizeAgentRunRouteChange(value.modelRouteChange);
     if (modelRouteChange) {

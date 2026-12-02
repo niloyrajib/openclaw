@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { getInternalToolResultContentSource } from "../../packages/agent-core/src/internal-hooks.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { NODE_FS_LIST_DIR_COMMAND } from "../infra/node-commands.js";
 import { logCodeModeFailure } from "../logging/code-mode-diagnostic.js";
@@ -456,7 +457,11 @@ export async function runBridgeRequest(params: {
         // reads, or note publication, even when the cancellation race has settled.
         signal?.throwIfAborted();
         requireCodeModeSwarmEnabled(params.ctx);
-        value = await handlers[params.request.method](params);
+        const result = await handlers[params.request.method](params);
+        if (getInternalToolResultContentSource(result) === "network") {
+          params.runtime.observeNetworkContent(params.parentToolCallId);
+        }
+        value = result;
         break;
       }
       case "skillsList": {

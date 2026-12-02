@@ -343,6 +343,7 @@ function planTerminalCompletion(
       (completion.resultText !== undefined || completion.capturedAt !== undefined)
     ) {
       completion.resultText = undefined;
+      completion.resultTurnTainted = undefined;
       completion.capturedAt = undefined;
     }
   }
@@ -379,6 +380,7 @@ function planTerminalCompletion(
   }
   if (completeParams.completionSnapshot) {
     completion.resultText = completeParams.completionSnapshot.resultText;
+    completion.resultTurnTainted = undefined;
     completion.capturedAt = completeParams.completionSnapshot.capturedAt;
   }
 
@@ -395,6 +397,7 @@ function planTerminalCompletion(
           ? SILENT_REPLY_TOKEN
           : null;
     completion.capturedAt = endedAt;
+    completion.resultTurnTainted = undefined;
   }
 
   const closesAsIntentionalNonDelivery =
@@ -414,6 +417,7 @@ function planTerminalCompletion(
   if (completion.resultText === undefined) {
     if (sessionSuperseded || executionOutcome.status === "error") {
       completion.resultText = null;
+      completion.resultTurnTainted = undefined;
       completion.capturedAt = prepared.now;
     } else {
       const capture = prepared.capture;
@@ -427,6 +431,7 @@ function planTerminalCompletion(
         );
       }
       completion.resultText = capture.resultText;
+      completion.resultTurnTainted = capture.resultTurnTainted;
       completion.capturedAt = capture.capturedAt;
     }
   }

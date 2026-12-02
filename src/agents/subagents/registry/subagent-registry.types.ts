@@ -6,7 +6,10 @@ import type { SessionEntry } from "../../../config/sessions/types.js";
 import type { SubagentEndReason } from "../../../context-engine/types.js";
 import type { QueuedOperatorRecoverySource } from "../../../gateway/operator-run-recovery-source.codec.js";
 import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
-import type { AgentRunTerminalReplySnapshot } from "../../agent-run-terminal-reply.types.js";
+import type {
+  AgentRunTerminalReplySnapshot,
+  ObservedAgentRunTerminalReply,
+} from "../../agent-run-terminal-reply.types.js";
 import type { OperationalRunInstanceRef } from "../../operational-run-instance.js";
 import type { AgentRunSessionTarget } from "../../run-session-target.types.js";
 import type { SpawnSubagentMode } from "../spawn/subagent-spawn.types.js";
@@ -88,6 +91,13 @@ export type SubagentCompletionState = {
   fallbackResultText?: string | null;
   fallbackCapturedAt?: number;
   terminalReply?: AgentRunTerminalReplySnapshot;
+};
+
+/** Markers travel with the matching frozen text when the registry is read or rewritten. */
+export type SubagentCompletionWithProvenance = SubagentCompletionState & {
+  resultTurnTainted?: true;
+  fallbackResultTurnTainted?: true;
+  terminalReply?: ObservedAgentRunTerminalReply;
 };
 
 type SwarmCollectorCompletion = NonNullable<SubagentRunReadRecord["collectorCompletion"]> & {
@@ -244,6 +254,10 @@ export type SubagentRunRecord = Omit<SubagentRunReadRecord, "execution" | "colle
   /** Set after failed-launch context-engine cleanup succeeds, preventing duplicate end hooks. */
   contextEngineCleanupCompletedAt?: number;
   collectorCompletion?: SwarmCollectorCompletion;
+};
+
+export type SubagentRunWithResultProvenance = SubagentRunRecord & {
+  completion?: SubagentCompletionWithProvenance;
 };
 
 /** Lifecycle facts needed to protect child transcripts during session maintenance. */

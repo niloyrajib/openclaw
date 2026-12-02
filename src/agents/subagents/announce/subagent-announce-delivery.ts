@@ -1,3 +1,4 @@
+import { getRunTaint } from "../../../../packages/agent-core/src/turn-taint.js";
 import { completionRequiresMessageToolDelivery } from "../../../auto-reply/reply/completion-delivery-policy.js";
 import { getRuntimeConfig as getSubagentAnnounceRuntimeConfig } from "../../../config/config.js";
 import type { SessionEntry } from "../../../config/sessions/types.js";
@@ -18,8 +19,10 @@ import {
   type InputProvenance,
 } from "../../../sessions/input-provenance.js";
 import { isCronSessionKey } from "../../../sessions/session-key-utils.js";
-import { createUserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.js";
-import type { UserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.types.js";
+import {
+  buildPersistedUserTurnMessage,
+  createUserTurnTranscriptRecorder,
+} from "../../../sessions/user-turn-transcript.js";
 import { captureOpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.js";
 import type { OpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.types.js";
 import { INTERNAL_MESSAGE_CHANNEL } from "../../../utils/message-channel.js";
@@ -234,9 +237,7 @@ async function deliverSubagentAnnouncementBound(
   }
 
   const runtimeContextFragments = buildAgentInternalEventContext(internalEvents);
-  let createCompletionUserTurnTranscriptRecorder:
-    | ((sessionId: string) => UserTurnTranscriptRecorder)
-    | undefined;
+  let createCompletionUserTurnTranscriptRecorder: SubagentAnnounceDirectParams["createUserTurnTranscriptRecorder"];
   if (params.expectsCompletionMessage) {
     const directIdempotencyKey = params.directIdempotencyKey;
     const requesterAgentId = params.requesterAgentId;
@@ -253,14 +254,18 @@ async function deliverSubagentAnnouncementBound(
       sourceTool: sourceTool ?? "subagent_announce",
     };
     // The recorder guards the exact requester session the completion steers into.
-    createCompletionUserTurnTranscriptRecorder = (sessionId) =>
-      createUserTurnTranscriptRecorder({
-        input: {
-          text: transcriptMessage,
-          subagentCompletions: params.subagentCompletions,
-          idempotencyKey: `${directIdempotencyKey}:active-wake`,
-          provenance,
-        },
+    createCompletionUserTurnTranscriptRecorder = (sessionId) => {
+      const receivingOperation = params.controllerInput?.mailbox.owner.active;
+      return createUserTurnTranscriptRecorder({
+        message: buildPersistedUserTurnMessage(
+          {
+            text: transcriptMessage,
+            subagentCompletions: params.subagentCompletions,
+            idempotencyKey: `${directIdempotencyKey}:active-wake`,
+            provenance,
+          },
+          params.turnTainted,
+        ),
         target: async () => {
           const loaded = await loadRequesterSessionEntry(
             targetRequesterSessionKey,
@@ -279,8 +284,15 @@ async function deliverSubagentAnnouncementBound(
             config: loaded.cfg,
           };
         },
+        onMessagePersisted:
+          params.turnTainted && receivingOperation
+            ? () => {
+                getRunTaint(receivingOperation).markTainted();
+              }
+            : undefined,
         errorContext: "active requester completion transcript",
       });
+    };
   }
   if (sourceOwnerChanged()) {
     return { delivered: false, path: "none", reason: "source_owner_changed" };

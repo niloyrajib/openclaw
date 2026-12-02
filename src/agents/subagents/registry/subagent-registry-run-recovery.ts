@@ -42,6 +42,7 @@ import { SubagentWaitManager } from "./subagent-registry-run-wait.js";
 import type {
   RequesterSettleWakeState,
   SubagentRunRecord,
+  SubagentRunWithResultProvenance,
   SubagentAdmissionRejection,
   SubagentSessionEffects,
 } from "./subagent-registry.types.js";
@@ -391,7 +392,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
       replacement = await mutateSubagentRuns(
         [...runIds],
         (rows) => {
-          const source = rows.get(previousRunId);
+          const source: SubagentRunWithResultProvenance | undefined = rows.get(previousRunId);
           if (
             !source ||
             !isSameSubagentRunOwner(source, selected) ||
@@ -528,6 +529,12 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
               required: source.expectsCompletionMessage === true,
               fallbackResultText: preserveFrozenResultFallback
                 ? source.completion?.resultText
+                : undefined,
+              fallbackResultTurnTainted: preserveFrozenResultFallback
+                ? (source.completion?.resultTurnTainted ??
+                  (source.completion?.terminalReply?.disposition === "visible"
+                    ? source.completion.terminalReply.turnTainted
+                    : undefined))
                 : undefined,
               fallbackCapturedAt: preserveFrozenResultFallback
                 ? source.completion?.capturedAt

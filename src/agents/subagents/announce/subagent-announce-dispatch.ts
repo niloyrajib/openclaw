@@ -48,6 +48,7 @@ export type SubagentAnnounceDirectParams = {
   requesterAgentId?: string;
   targetRequesterSessionKey: string;
   triggerMessage: string;
+  turnTainted?: true;
   internalEvents?: AgentInternalEvent[];
   subagentCompletions?: readonly SubagentCompletion[];
   /** Exact producer-owned outputs admitted as inputs to the completion turn. */

@@ -70,6 +70,7 @@ import {
 } from "./tool-media-payloads.js";
 
 export function prepareEmbeddedRunTerminal(input: {
+  isTurnTainted?: () => boolean;
   mergeToolMedia?: ReturnType<typeof createPendingToolMediaCarry>["merge"];
   runParams: RunEmbeddedAgentInternalParams;
   replyDeliveryState?: ReplyDeliveryState;
@@ -213,7 +214,10 @@ export function prepareEmbeddedRunTerminal(input: {
   }
   const finalAssistantVisibleText = parseReplyDirectives(preparedTerminalReply.text).text;
   if (preparedTerminalReply.terminalReply.disposition === "visible") {
-    preparedTerminalReply.terminalReply = sanitizeAgentRunTerminalReply(finalAssistantVisibleText);
+    preparedTerminalReply.terminalReply = sanitizeAgentRunTerminalReply(
+      finalAssistantVisibleText,
+      input.isTurnTainted?.(),
+    );
   }
   // Diagnostics record only the model's own latest message. The latest
   // current-attempt message outranks the last completed one so a later partial

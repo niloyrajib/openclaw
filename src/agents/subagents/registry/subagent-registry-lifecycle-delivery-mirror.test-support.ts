@@ -66,7 +66,7 @@ export function registerDeliveryMirrorCases({
       const join = observeRootWork();
       await createLifecycleController({
         entry,
-        captureSubagentCompletionReply: vi.fn(async () => text),
+        captureSubagentCompletionReply: vi.fn(async () => ({ text })),
         runSubagentAnnounceFlow: vi.fn<SubagentLifecycleOptions["runSubagentAnnounceFlow"]>(
           async ({ onDeliveryResult }) => {
             await onDeliveryResult?.({ delivered: false, path: "direct", error: failure });

@@ -388,7 +388,7 @@ export function registerNativeCompletionAuthorityTest({
         beforeWrite,
         captureSubagentCompletionReply: async () => {
           await gate.wait();
-          return "old result";
+          return { text: "old result" };
         },
       });
       const pending = completeRun(controller, entry, {

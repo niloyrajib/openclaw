@@ -1,32 +1,46 @@
 import { HEARTBEAT_TOKEN, isSilentReplyText } from "../../../auto-reply/tokens.js";
-import type { AgentRunTerminalReplySnapshot } from "../../agent-run-terminal-reply.types.js";
+import type { ObservedAgentRunTerminalReply } from "../../agent-run-terminal-reply.types.js";
 
-export function resolveSubagentCompletionResultText(entry: {
+export type SubagentOutput = { text: string; turnTainted?: true };
+
+type SubagentResultEntry = {
   completion?: {
     resultText?: string | null;
+    resultTurnTainted?: true;
     fallbackResultText?: string | null;
-    terminalReply?: AgentRunTerminalReplySnapshot;
+    fallbackResultTurnTainted?: true;
+    terminalReply?: ObservedAgentRunTerminalReply;
   };
   execution: {
     outcome?: { status: "ok" | "error" | "timeout" | "unknown" };
   };
-}): string | undefined {
+};
+
+export function resolveSubagentCompletionResult(
+  entry: SubagentResultEntry,
+): SubagentOutput | undefined {
   const terminalReply = entry.completion?.terminalReply;
   if (terminalReply) {
-    return terminalReply.disposition === "visible" ? terminalReply.text : undefined;
+    return terminalReply.disposition === "visible" ? terminalReply : undefined;
   }
   const primary = entry.completion?.resultText?.trim();
   const fallback = entry.completion?.fallbackResultText?.trim();
-  if (entry.execution.outcome?.status !== "ok") {
-    return primary || fallback || undefined;
-  }
-  if (primary === HEARTBEAT_TOKEN) {
+  const success = entry.execution.outcome?.status === "ok";
+  if (success && primary === HEARTBEAT_TOKEN) {
     return undefined;
   }
-  if (primary && !isSilentReplyText(primary)) {
-    return primary;
+  if (primary && (!success || !isSilentReplyText(primary))) {
+    return { text: primary, turnTainted: entry.completion?.resultTurnTainted };
   }
-  return fallback && fallback !== HEARTBEAT_TOKEN && !isSilentReplyText(fallback)
-    ? fallback
-    : undefined;
+  if (fallback && (!success || (fallback !== HEARTBEAT_TOKEN && !isSilentReplyText(fallback)))) {
+    return { text: fallback, turnTainted: entry.completion?.fallbackResultTurnTainted };
+  }
+  return undefined;
+}
+
+// Text-only views share the same selection as provenance-aware delivery.
+export function resolveSubagentCompletionResultText(
+  entry: SubagentResultEntry,
+): string | undefined {
+  return resolveSubagentCompletionResult(entry)?.text;
 }

@@ -4,6 +4,7 @@ import {
   resolveCompactionThreshold,
 } from "@openclaw/ai/internal/shared";
 import { isPathRelativeEscape } from "@openclaw/fs-safe/path";
+import { runTaintBindings } from "../../../../packages/agent-core/src/turn-taint.js";
 import { getRuntimeConfigSnapshot } from "../../../config/config.js";
 import type { ModelCompatConfig } from "../../../config/zod-schema.model-compat.js";
 import { OPENCLAW_EMBEDDED_CONTEXT_ENGINE_HOST } from "../../../context-engine/host-compat.js";
@@ -82,7 +83,7 @@ import {
   logEmbeddedRunStageSummary,
 } from "./attempt-stage-timing.js";
 import { hydratePromptMediaMessages } from "./images.js";
-import type { EmbeddedRunAttemptInternalParams } from "./internal-params.js";
+import type { EmbeddedRunAttemptWithRunTaint } from "./internal-params.js";
 import { MidTurnPrecheckSignal, type MidTurnPrecheckRequest } from "./midturn-precheck.js";
 import { resolveProjectedRequestPressure } from "./preemptive-compaction.js";
 import { promptImageSessionKey } from "./prompt-image-decisions.js";
@@ -255,7 +256,7 @@ export function installEmbeddedAttemptContextGuards(input: {
   activeContextEngine?: ContextEngine;
   activeSession: AgentSession;
   agentDir: string;
-  attempt: EmbeddedRunAttemptInternalParams;
+  attempt: EmbeddedRunAttemptWithRunTaint;
   computerContextEpoch: { value: number };
   spillOwner?: SpillOwner;
   dropThinkingBlocksForEstimate: boolean;
@@ -442,6 +443,9 @@ export function installEmbeddedAttemptContextGuards(input: {
       : { ...update, content: bounded.content, details: bounded.details };
   };
 
+  if (attempt.runTaint) {
+    runTaintBindings().set(activeSession.agent, attempt.runTaint);
+  }
   const previousContextTransform = activeSession.agent.transformContext;
   activeSession.agent.transformContext = async (messages, signal) => {
     let localRoots: readonly string[] | undefined;
@@ -551,6 +555,7 @@ export function installEmbeddedAttemptContextGuards(input: {
     getAfterTurnCheckpoint: () => afterTurnCheckpoint,
     recordCacheTouch: cacheTouch.recordCacheTouch,
     remove: () => {
+      runTaintBindings().delete(activeSession.agent);
       activeSession.agent.transformContext = previousContextTransform;
       activeSession.agent.afterToolCall = previousAfterToolCall;
       providerToolResultObserver.set(activeSession.agent, previousProviderToolResult);

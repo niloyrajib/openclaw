@@ -8,6 +8,8 @@ import {
 } from "../../../config/runtime-snapshot.js";
 import { resolvePhysicalSessionStorePath } from "../../../config/sessions/session-store-path.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { buildRuntimeContextCustomMessage } from "../../embedded-agent-runner/run/runtime-context-prompt.js";
+import { createAgentTurnTaintState } from "../../embedded-agent-runner/run/turn-taint-state.js";
 import { buildRuntimeFactsContext } from "../../runtime-facts-prompt.js";
 import type { SubagentRunRecordOverrides } from "../../subagent-test-fixtures.test-helpers.js";
 import { buildActiveSubagentRuntimeContext } from "./subagent-active-context.js";
@@ -19,9 +21,11 @@ import {
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const parent = "agent:main:main";
 const retryAt = 1_800_000_000_000;
-const promptFor = (
+const promptFor = async (
   overrides: Partial<Parameters<typeof buildActiveSubagentRuntimeContext>[0]> = {},
-) => buildActiveSubagentRuntimeContext({ cfg: {}, controllerSessionKey: parent, ...overrides });
+) =>
+  (await buildActiveSubagentRuntimeContext({ cfg: {}, controllerSessionKey: parent, ...overrides }))
+    ?.text;
 function seed(overrides: SubagentRunRecordOverrides) {
   seedSubagentRunForReadTest({
     childSessionKey: `agent:main:subagent:${overrides.runId}`,
@@ -61,6 +65,54 @@ afterEach(async () => {
   await resetSubagentRegistryForTests({ persist: false });
   clearRuntimeConfigSnapshot();
 });
+
+it.each([false, true])(
+  "propagates the selected child source in pending parent context (%s)",
+  async (network) => {
+    const text = "Pending weather summary.";
+    seedResult({
+      runId: "pending-weather",
+      completion: {
+        required: true,
+        resultText: text,
+        ...(network ? { resultTurnTainted: true } : {}),
+      },
+    });
+    const params = {
+      cfg: {},
+      sessionKey: parent,
+      agentId: "main",
+      capabilityToolNames: new Set<string>(),
+    };
+    const first = createAgentTurnTaintState();
+    const facts = await buildRuntimeFactsContext({
+      ...params,
+      sentHistory: [],
+      runTaint: first,
+    });
+    const pending = facts.find((fact) => fact.text.includes(text));
+    expect(pending?.kind).toBe("conversation-data");
+    if (network) {
+      expect(pending).toHaveProperty("turnTainted", true);
+    } else {
+      expect(pending).not.toHaveProperty("turnTainted");
+    }
+    expect(first.isTainted()).toBe(network);
+
+    const retained = buildRuntimeContextCustomMessage(
+      facts.map((fact) => fact.text).join("\n\n"),
+      facts,
+    );
+    const next = createAgentTurnTaintState();
+    const updates = await buildRuntimeFactsContext({
+      ...params,
+      sentHistory: [retained],
+      runTaint: next,
+    });
+    expect(updates.some((fact) => fact.text.includes(text))).toBe(false);
+    expect(next.isTainted()).toBe(network);
+  },
+);
 
 it.each(["same", "replaced", "unknown"] as const)(
   "keeps pending child context bound to the parent store: %s",

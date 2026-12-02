@@ -51,7 +51,10 @@ import {
   assertSubagentRegistryWriteSourceCurrent,
   assertSubagentRegistryWriteOutcomeKnown,
 } from "./subagent-registry-persistence.js";
-import type { SubagentRunRecord } from "./subagent-registry.types.js";
+import type {
+  SubagentRunRecord,
+  SubagentRunWithResultProvenance,
+} from "./subagent-registry.types.js";
 import { observeSubagentRequesterDelivery } from "./subagent-requester-delivery.js";
 import { hasRequesterCompletionCohort } from "./subagent-requester-settle-identity.js";
 import { hasRequesterTurnYielded } from "./subagent-requester-turn-custody.js";
@@ -133,7 +136,7 @@ export const startSubagentAnnounceCleanupFlow = (
   if (!publishedEntry || resolveSubagentChildAuthority(publishedEntry).status === "mismatch") {
     return false;
   }
-  let entry = publishedEntry;
+  let entry: SubagentRunWithResultProvenance = publishedEntry;
   let runId = entry.runId;
   const runtimeKey = getSubagentRunRuntimeKey(observedEntry);
   if (entry.killReconciliation) {
@@ -401,7 +404,9 @@ export const startSubagentAnnounceCleanupFlow = (
     timeoutMs: params.subagentAnnounceTimeoutMs,
     cleanup: suppressSessionEffects ? "keep" : cleanup,
     roundOneReply: entry.completion?.resultText ?? undefined,
+    resultTurnTainted: entry.completion?.resultTurnTainted,
     fallbackReply: entry.completion?.fallbackResultText ?? undefined,
+    fallbackResultTurnTainted: entry.completion?.fallbackResultTurnTainted,
     endedReason: entry.endedReason,
     wakeOnDescendantSettle: pendingPayload.wakeOnDescendantSettle === true,
     suppressChildSessionEffects: suppressSessionEffects,

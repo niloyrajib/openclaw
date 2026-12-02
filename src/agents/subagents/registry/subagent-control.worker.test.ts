@@ -319,7 +319,7 @@ it.each([
       vi.mocked(loadAgentRuntimePluginRegistryHandle).mockReturnValue(registry);
       pluginHooks.initializeGlobalHookRunner(registry);
       onTestFinished(pluginHooks.resetGlobalHookRunner);
-      fixture.capture.mockResolvedValue(reply.text);
+      fixture.capture.mockResolvedValue({ text: reply.text });
     }
     const requester = subagentCaller ? "agent:main:subagent:controller" : "agent:main:main";
     const config = structuredClone(getRuntimeConfig());
@@ -554,7 +554,7 @@ describe("subagent progress drafts", () => {
   });
 
   async function endRun(runId: string, data: Record<string, unknown> = {}) {
-    fixture.capture.mockResolvedValue(CHILD_RESULT);
+    fixture.capture.mockResolvedValue({ text: CHILD_RESULT });
     emitAgentEvent({
       runId,
       sessionKey: subagentRuns.get(runId)!.childSessionKey,

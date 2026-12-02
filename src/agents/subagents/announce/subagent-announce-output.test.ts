@@ -43,18 +43,28 @@ describe("captureSubagentCompletionReply", () => {
 
   it("returns immediate assistant output without polling", async () => {
     readMessages.mockResolvedValue([textAssistant("Immediate completion")]);
-    await expect(capture()).resolves.toBe("Immediate completion");
+    await expect(capture()).resolves.toEqual({ text: "Immediate completion" });
     expect(readMessages).toHaveBeenCalledOnce();
   });
 
   it("captures the final assistant reply at the deadline", async () => {
     const startedAt = performance.now();
     readMessages.mockImplementation(async () =>
-      performance.now() - startedAt >= 50 ? [textAssistant("Requester-visible final result")] : [],
+      performance.now() - startedAt >= 50
+        ? [
+            {
+              ...textAssistant("Requester-visible final result"),
+              __openclaw: { turnTainted: true },
+            },
+          ]
+        : [],
     );
     const pending = capture();
     await vi.runAllTimersAsync();
-    await expect(pending).resolves.toBe("Requester-visible final result");
+    await expect(pending).resolves.toEqual({
+      text: "Requester-visible final result",
+      turnTainted: true,
+    });
     expect(performance.now() - startedAt).toBe(50);
   });
 
@@ -133,7 +143,9 @@ async function expectOutput(
   outcome?: Parameters<typeof readSubagentOutput>[1],
 ) {
   installOutputDeps({ messages });
-  await expect(readSubagentOutput(childKey, outcome)).resolves.toBe(expected);
+  await expect(readSubagentOutput(childKey, outcome)).resolves.toEqual(
+    expected === undefined ? undefined : { text: expected },
+  );
 }
 
 function sessionsYieldTurn(message = "Waiting for subagent completion.") {
@@ -179,14 +191,16 @@ describe("readSubagentOutput", () => {
     const deps = installOutputDeps({ messages: [textAssistant("owned answer")] });
     await expect(readSubagentOutput("global")).resolves.toBeUndefined();
     expect(deps.callGateway).not.toHaveBeenCalled();
-    await expect(readSubagentOutput("global", undefined, { childAgentId: "worker" })).resolves.toBe(
-      "owned answer",
-    );
+    await expect(
+      readSubagentOutput("global", undefined, { childAgentId: "worker" }),
+    ).resolves.toEqual({ text: "owned answer" });
     expect(deps.callGateway).toHaveBeenCalledWith({
       method: "chat.history",
       params: { sessionKey: "global", limit: 100, agentId: "worker" },
     });
-    await expect(readSubagentOutput("agent:worker:subagent:owned")).resolves.toBe("owned answer");
+    await expect(readSubagentOutput("agent:worker:subagent:owned")).resolves.toEqual({
+      text: "owned answer",
+    });
     expect(deps.callGateway).toHaveBeenLastCalledWith({
       method: "chat.history",
       params: { sessionKey: "agent:worker:subagent:owned", limit: 100, agentId: "worker" },
@@ -276,7 +290,7 @@ describe("readSubagentOutput", () => {
     };
     await expect(
       readSubagentOutput(sessionTarget.sessionKey, undefined, { sessionTarget }),
-    ).resolves.toBe("fresh recovered output");
+    ).resolves.toEqual({ text: "fresh recovered output" });
     expect(deps.readSessionMessagesAsync).toHaveBeenCalledWith(sessionTarget, {
       mode: "recent",
       maxMessages: 100,
