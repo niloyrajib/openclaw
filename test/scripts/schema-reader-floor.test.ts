@@ -41,6 +41,8 @@ function evaluate(
     bump?: number;
     postgresSteps?: PostgresStep[];
     compatibility?: Sides[SchemaFamily]["compatibility"];
+    changedPostgresCatalogFiles?: string[];
+    postgresCatalog?: Sides[SchemaFamily]["postgresCatalog"];
   } = {},
   changedGuardFiles: string[] = [],
 ) {
@@ -55,8 +57,14 @@ function evaluate(
     sql: change.sql ? change.sql(before.sql) : before.sql,
     compatibility: change.compatibility ?? before.compatibility,
     postgresSteps: change.postgresSteps ?? [],
+    postgresCatalog: change.postgresCatalog ?? before.postgresCatalog,
   };
-  return evaluateSchemaReaderFloor({ base, head, changedGuardFiles });
+  return evaluateSchemaReaderFloor({
+    base,
+    head,
+    changedGuardFiles,
+    changedPostgresCatalogFiles: change.changedPostgresCatalogFiles ?? [],
+  });
 }
 
 it("passes current main", () => {
@@ -247,6 +255,7 @@ it("reads the base catalog from the base SQL, not the head's generated catalogs"
       base: sides(baseSql),
       head: sides(addColumn(baseSql, "session_windows", "floor_probe TEXT")),
       changedGuardFiles: [],
+      changedPostgresCatalogFiles: [],
     }),
   ).toEqual([]);
 });
@@ -322,4 +331,103 @@ it("reads every runtime file that stores, declares or computes a reader floor", 
   expect(
     [...new Set([...writers, ...callers])].filter((file) => !listed.has(file)).toSorted(),
   ).toEqual([]);
+});
+
+it("fails a PostgreSQL catalog change without a version bump", () => {
+  const file = "src/state/postgres-schema.generated/agent.postgres.sql";
+  const [message, ...rest] = evaluate("agent", { changedPostgresCatalogFiles: [file] });
+  expect(rest).toEqual([]);
+  expect(message).toContain(`\`${file}\``);
+  expect(message).toContain("a maintainer lands this PR by hand");
+});
+
+it("ignores generated SQLite catalogs when checking PostgreSQL version bumps", () => {
+  for (const name of [
+    ...["agent", "state", "client", "daemon", "memory"].flatMap((store) => [
+      `sqlite-${store}-catalogs.ts`,
+      `sqlite-${store}-catalogs.json`,
+    ]),
+    "sqlite-catalogs.ts",
+    "manifest.json",
+    "portability-report.json",
+    "portability-report.md",
+    "agent-port.json",
+    "state-port.json",
+  ]) {
+    expect(
+      evaluate("agent", {
+        changedPostgresCatalogFiles: [`src/state/postgres-schema.generated/${name}`],
+      }),
+    ).toEqual([]);
+  }
+});
+
+it("requires the changed PostgreSQL catalog's own family to advance", () => {
+  const file = "src/state/postgres-schema.generated/state.postgres.sql";
+  const [message, ...rest] = evaluate("agent", {
+    bump: 1,
+    changedPostgresCatalogFiles: [file],
+  });
+  expect(rest).toEqual([]);
+  expect(message).toContain(`\`${file}\``);
+  expect(message).toContain("cannot be classified");
+});
+
+describe("PostgreSQL catalog compatibility", () => {
+  const column = {
+    table: "floor_probe",
+    kind: "column",
+    value: {
+      name: "retained",
+      type: "text",
+      nullable: true,
+      identity: false,
+      default: null,
+      position: 1,
+    },
+  };
+  const catalog = [{ table: "floor_probe", kind: "table", value: null }, column];
+  function compare(postgresCatalog: typeof catalog, bump = 1) {
+    const version = current.agent.version;
+    const base = {
+      agent: { ...current.agent, postgresCatalog: catalog },
+      state: current.state,
+    };
+    return evaluateSchemaReaderFloor({
+      base,
+      head: {
+        ...base,
+        agent: {
+          ...base.agent,
+          version: version + bump,
+          postgresCatalog,
+          postgresSteps: [
+            ...current.agent.postgresSteps,
+            ...(bump ? [{ version: version + bump, minReader: baseFloor("agent") }] : []),
+          ],
+        },
+      },
+      changedGuardFiles: [],
+      changedPostgresCatalogFiles: ["src/state/postgres-schema.generated/agent-runtime.ts"],
+    });
+  }
+  it.each([
+    ["drop", catalog.slice(0, 1)],
+    ["type change", [catalog[0]!, { ...column, value: { ...column.value, type: "bigint" } }]],
+    [
+      "tightened constraint",
+      [catalog[0]!, { ...column, value: { ...column.value, nullable: false } }],
+    ],
+    ["rename", [catalog[0]!, { ...column, value: { ...column.value, name: "renamed" } }]],
+  ])("rejects a new step with the old reader floor after a column %s", (_name, head) => {
+    expect(compare(head).join("\n")).toContain("not additive");
+  });
+  it("passes a nullable PostgreSQL addition with a version bump", () => {
+    expect(
+      compare([...catalog, { ...column, value: { ...column.value, name: "added", position: 2 } }]),
+    ).toEqual([]);
+  });
+  it("rejects an existing step's visible catalog edit at the same version", () => {
+    expect(compare(catalog.slice(0, 1), 0).join("\n")).toContain("not additive");
+  });
 });

@@ -48,10 +48,25 @@ Schema changes are additive by default. The `schema-reader-floor` CI check
 or changes existing tables without a version bump: a per-agent step the classifier
 of the base build rejects (the base allowlists decide, because older readers run
 them), every shared-state version bump, a new PostgreSQL step without a supported
-`minReader` at or below the floor of the base's newest step, a raised `minReader` on an existing PostgreSQL step, a new
-allowlist entry for an existing table, column or index, and any edit to the
-classifier itself. The check has no in-repo bypass; maintainers land an intended
-floor raise by hand.
+`minReader` at or below the floor of the base's newest step, a raised `minReader`
+on an existing PostgreSQL step, and a non-additive generated PostgreSQL catalog
+change that retains the old reader floor, even when the schema version advances.
+PostgreSQL facts use the same base-reader definition classifier and allowances
+as SQLite, with PostgreSQL's admission owner deciding nullable additions.
+Generated DDL edits with unchanged catalog facts cannot be classified and also
+fail if the floor does not advance. New allowlist entries for existing objects
+and classifier edits remain guarded. The check has no in-repo bypass;
+maintainers land an intended floor raise by hand.
+
+Known limits: an additive catalog fact can hide an unrelated DDL-only edit in the
+same change, because `expectedCatalog` omits CHECK expressions and trigger bodies.
+Edits to an already-existing step's migration SQL are also not checked directly:
+they are detected only when reflected in the compared generated facts, or when
+generated DDL changes with the facts otherwise unchanged. SQL-only edits, data
+transforms, and reader behavior outside catalog facts remain outside this check.
+It does not parse SQL. A maintainer option is to add semantic CHECK and trigger
+body facts to the generated catalog; that would close those expression/body
+blind spots without blanket-guarding generator refactors.
 
 Catalog checks permit unknown tables and nullable columns while validating known
 objects. A column-local `CHECK` is additive only if it accepts both explicit NULL

@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { StoreSchema } from "../src/infra/database-engine/contract.ts";
+import type { PostgresCatalogFact } from "../src/infra/database-engine/postgres-catalog.ts";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { isRecord } from "./lib/record-shared.mjs";
 import {
@@ -28,6 +29,7 @@ import {
 type Modules = Map<string, Record<string, unknown>>;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const POSTGRES_CATALOG_DIR = "src/state/postgres-schema.generated";
 const VERSION_NAMES = {
   agent: "OPENCLAW_AGENT_SCHEMA_VERSION",
   state: "OPENCLAW_STATE_SCHEMA_VERSION",
@@ -35,6 +37,10 @@ const VERSION_NAMES = {
 const ENGINE_EXPORTS = {
   agent: "agentEngineSchema",
   state: "stateEngineSchema",
+} as const;
+const POSTGRES_RUNTIMES = {
+  agent: { file: `${POSTGRES_CATALOG_DIR}/agent-runtime.ts`, name: "agentPostgresRuntime" },
+  state: { file: `${POSTGRES_CATALOG_DIR}/runtime.ts`, name: "statePostgresRuntime" },
 } as const;
 const COMPATIBILITY_KEYS = [
   "allowCompatibleAdditiveColumns",
@@ -82,6 +88,7 @@ function pickCompatibilityExports(
 
 function familyFiles(family: SchemaFamily): string[] {
   return [
+    POSTGRES_RUNTIMES[family].file,
     ...SCHEMA_READER_FLOOR_ALLOWLIST_FILES[family],
     SCHEMA_READER_FLOOR_ENGINE_FILES[family],
     ...SCHEMA_READER_FLOOR_STEP_FILES[family],
@@ -97,9 +104,13 @@ function floorSide(
   const engine = modules.get(SCHEMA_READER_FLOOR_ENGINE_FILES[family])?.[ENGINE_EXPORTS[family]] as
     | Pick<StoreSchema, "postgresMigrations">
     | undefined;
+  const runtime = modules.get(POSTGRES_RUNTIMES[family].file)?.[POSTGRES_RUNTIMES[family].name] as
+    | { expectedCatalog: readonly PostgresCatalogFact[] }
+    | undefined;
   return {
     version: readVersion(versions, family),
     sql,
+    postgresCatalog: runtime?.expectedCatalog ?? [],
     compatibility: pickCompatibilityExports(
       SCHEMA_READER_FLOOR_ALLOWLIST_FILES[family].map((file) => modules.get(file)),
     ),
@@ -191,10 +202,18 @@ async function main() {
     const before = gitShow(base, file);
     return before !== undefined && before !== fs.readFileSync(path.join(repoRoot, file), "utf8");
   });
+  const changedPostgresCatalogFiles = childProcess
+    .spawnSync("git", ["diff", "--name-only", base, "--", POSTGRES_CATALOG_DIR], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    })
+    .stdout.split("\n")
+    .filter(Boolean);
   const messages = evaluateSchemaReaderFloor({
     base: await readBaseFloorSides(base),
     head: await readHeadFloorSides(),
     changedGuardFiles,
+    changedPostgresCatalogFiles,
   });
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
   if (messages.length === 0) {
