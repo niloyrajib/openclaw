@@ -7,7 +7,6 @@ import type { MarkdownRenderOptions } from "../../../components/markdown-render-
 import {
   type ChatMessageRenderPreparation,
   prepareChatMessageRender,
-  resolveMessageDisplayMarkdown,
 } from "../../../lib/chat/message-display.ts";
 import { extractThinkingCached } from "../../../lib/chat/message-extract.ts";
 import {
@@ -23,11 +22,11 @@ import { readAsyncQuestions } from "./chat-async-question-content.ts";
 import { hasUserFileAttachments } from "./chat-message-attachments.ts";
 import type { GroupedMessageOptions } from "./chat-message-bubble-options.ts";
 import { openMessageImage } from "./chat-message-image-open.ts";
+import { readMarkdownImageSlots } from "./chat-message-media-markdown.ts";
 import {
   prepareMarkdownMediaSource,
-  readMarkdownImageSlots,
-} from "./chat-message-media-markdown.ts";
-import { projectMessageMedia } from "./chat-message-media-projection.ts";
+  projectMessageMedia,
+} from "./chat-message-media-projection.ts";
 import type { AttachmentItem, ImageBlock, ImageRenderOptions } from "./chat-message-media.ts";
 import {
   type AssistantMessageDisclosure,
@@ -121,14 +120,11 @@ function preparedImageSlots(
     const inlineImages: ImageBlock[] = [];
     return { slots, inlineImages };
   }
-  const media = inOrder ? prepareMarkdownMediaSource(projection.orderedContent) : undefined;
-  const source = media
-    ? resolveMessageDisplayMarkdown(preparation.message, {
-        ...preparation.normalizedMessage,
-        content: [{ type: "text", text: media.markdown }],
-      })
-    : markdown;
-  const inline = readMarkdownImageSlots(source, rendered.options, media);
+  const media = inOrder
+    ? prepareMarkdownMediaSource(preparation, projection.orderedContent, rendered.options)
+    : undefined;
+  const source = media?.markdown ?? markdown;
+  const inline = readMarkdownImageSlots(source, media?.options ?? rendered.options, media);
   return {
     slots: inOrder
       ? [...projection.supplementalImages, ...inline.images]

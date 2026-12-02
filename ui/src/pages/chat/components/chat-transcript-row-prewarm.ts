@@ -5,15 +5,14 @@ import {
   prewarmSanitizedMarkdown,
   type MarkdownPrewarmMode,
 } from "../../../components/markdown.ts";
-import {
-  prepareChatMessageRender,
-  resolveMessageDisplayMarkdown,
-} from "../../../lib/chat/message-display.ts";
+import { prepareChatMessageRender } from "../../../lib/chat/message-display.ts";
 import { resolveCappedMessageId } from "../chat-message-recovery.ts";
 import type { GroupedMessageOptions } from "./chat-message-bubble-options.ts";
 import { messageMarkdownRenderOptions } from "./chat-message-bubble-presentation.ts";
-import { prepareMarkdownMediaSource } from "./chat-message-media-markdown.ts";
-import { projectMessageMedia } from "./chat-message-media-projection.ts";
+import {
+  prepareMarkdownMediaSource,
+  projectMessageMedia,
+} from "./chat-message-media-projection.ts";
 import type { TranscriptContent, TranscriptRow } from "./chat-transcript-layout.ts";
 import { GuardedTranscriptItem } from "./chat-transcript-render-guard.ts";
 
@@ -45,30 +44,22 @@ export function prewarmGroupedMessage(
     role === "assistant" &&
     Boolean(prepared.displayMarkdown) &&
     prepared.normalizedMessage.content.some((part) => part.type === "image");
-  const markdown = ordered
-    ? resolveMessageDisplayMarkdown(message, {
-        ...prepared.normalizedMessage,
-        content: [
-          {
-            type: "text",
-            text: prepareMarkdownMediaSource(
-              projectMessageMedia(message, prepared.normalizedMessage.content).orderedContent,
-            ).markdown,
-          },
-        ],
-      })
-    : prepared.displayMarkdown;
+  const options = messageMarkdownRenderOptions(role, prepared, prepared.displayMarkdown, {
+    ...opts,
+    isStreaming: false,
+  });
+  const media = ordered
+    ? prepareMarkdownMediaSource(
+        prepared,
+        projectMessageMedia(message, prepared.normalizedMessage.content).orderedContent,
+        options,
+      )
+    : undefined;
+  const markdown = media?.markdown ?? prepared.displayMarkdown;
   return (
     Boolean(markdown) &&
     !parseMarkdownJson(markdown) &&
-    prewarmSanitizedMarkdown(
-      markdown,
-      messageMarkdownRenderOptions(role, prepared, prepared.displayMarkdown, {
-        ...opts,
-        isStreaming: false,
-      }),
-      mode,
-    )
+    prewarmSanitizedMarkdown(markdown, media?.options ?? options, mode)
   );
 }
 

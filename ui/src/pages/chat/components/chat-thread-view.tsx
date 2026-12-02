@@ -1,5 +1,15 @@
 import type { JSX } from "@solidjs/web";
-import { Loading, Show, lazy, createMemo, createSignal, onSettled, useContext } from "solid-js";
+import {
+  Loading,
+  Show,
+  lazy,
+  createMemo,
+  createSignal,
+  onSettled,
+  refresh,
+  useContext,
+} from "solid-js";
+import { scheduleAbsoluteDeadline } from "../../../../../src/utils/absolute-deadline.ts";
 import { routeIdFromPath } from "../../../app-route-paths.ts";
 import { handleMarkdownCodeBlockClick } from "../../../components/markdown-code-blocks.ts";
 import {
@@ -38,6 +48,7 @@ import {
 } from "../chat-automation-projection-loader.ts";
 import { usePanePresentation } from "../chat-pane-presentation.ts";
 import {
+  getChatSearchExpiry,
   getExpandedToolCards,
   getExpandedUserMessages,
   getExpansionStateVersion,
@@ -48,8 +59,8 @@ import { splitChatConstruction, yieldChatTask } from "../yield-chat-task.ts";
 import { ChatConversationLoading } from "./chat-conversation-loading.tsx";
 import { ChatConversationMobile } from "./chat-conversation-presentation.ts";
 import { CHAT_HISTORY_BOUNDARY_HEIGHT_PX, ChatHistoryBoundary } from "./chat-history-boundary.tsx";
+import { ChatLazyBoundary } from "./chat-lazy-boundary.tsx";
 import { ChatPositionRail } from "./chat-position-rail-solid.tsx";
-import { watchChatSearchHighlight } from "./chat-search-highlight.ts";
 import {
   getTranscriptState,
   handleTranscriptContextMenu,
@@ -67,6 +78,10 @@ import { WIDGET_COMMENT_INTENT, type WidgetCommentIntent } from "./widget-commen
 import "../../../styles/chat/selection-annotations.css";
 
 registerEnglishCatalog(registerChatSessionEnglish);
+
+const TranscriptSearchHighlights = lazy(() => import("./chat-transcript-search-content.tsx"), {
+  export: "TranscriptSearchHighlights",
+});
 
 const TemplateReferenceView = lazy(
   () => import("../../../components/template-reference-view.tsx"),
@@ -344,7 +359,10 @@ function ChatThreadContent(
         input.props.announceTranscript !== false && !projection.searchOpen && !input.props.loading,
       );
     }
-    return { session, projection };
+    const searchExpiresAt = searchState.open
+      ? getChatSearchExpiry(paneId(), input.props.sessionKey)
+      : undefined;
+    return { session, projection, searchExpiresAt };
   });
   // Sample once before choosing the first row frame; cheap preparations need no placeholder.
   if (splitColdRows) {
@@ -435,17 +453,23 @@ function ChatThreadContent(
     <>
       <Show when={input.presented && root()}>
         {(element) => {
-          onSettled(() => {
-            const initialStopSearch = watchChatSearchHighlight(
-              element(),
-              getTranscriptState(paneId()).search,
-            );
-            return () => {
-              initialStopSearch();
-              setTemplateIntent(null);
-            };
-          });
-          return null;
+          onSettled(() => () => setTemplateIntent(null));
+          return (
+            <Show when={search().read().open}>
+              <Show when={current().searchExpiresAt} keyed>
+                {(expiresAt) => {
+                  onSettled(() => scheduleAbsoluteDeadline(expiresAt, () => void refresh(current)));
+                  return null;
+                }}
+              </Show>
+              <ChatLazyBoundary>
+                <TranscriptSearchHighlights
+                  root={element()}
+                  search={getTranscriptState(paneId()).search}
+                />
+              </ChatLazyBoundary>
+            </Show>
+          );
         }}
       </Show>
       <Show when={input.props.fetchLinkFavicon} keyed>

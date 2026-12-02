@@ -58,6 +58,14 @@ it.each([
   ["a message above the parse budget", `**hello** world ${"x".repeat(40_000)}`],
   ["a JSON message", '{"value":"**hello** world"}'],
   ["text around an image", "Hello ![chart](https://example.com/chart.png) world"],
+  [
+    "text around a positioned image",
+    [
+      { type: "text", text: "Hello" },
+      { type: "image", mimeType: "image/png", data: "cG5n" },
+      { type: "text", text: "world" },
+    ],
+  ],
 ])("does not match across content the transcript renders differently: %s", (_case, source) => {
   const groups = messageGroups({
     messages: [assistant(source, 1_000)],
@@ -116,18 +124,27 @@ it("finds a sent skill by its current display name without labeling literal refe
 
 it("keeps selected mention labels literal while searching surrounding formatting", () => {
   const source = "**Ask** @**Ada** now";
-  const message = user(source, 1_000, {
+  const metadata = {
     __openclaw: { humanMentions: [{ profileId: "ada", start: 8, end: 16 }] },
-  });
+  };
+  const messages = [
+    user(source, 1_000, metadata),
+    assistant(
+      [
+        { type: "image", mimeType: "image/png", data: "cG5n" },
+        { type: "text", text: source },
+      ],
+      1_001,
+      metadata,
+    ),
+  ];
   expect(
-    messageGroups({ messages: [message], searchOpen: true, searchQuery: "Ask **Ada** now" }),
-  ).toHaveLength(1);
+    messagesOf(messageGroups({ messages, searchOpen: true, searchQuery: "Ask **Ada** now" })),
+  ).toEqual(messages);
+  expect(messageGroups({ messages, searchOpen: true, searchQuery: "Ask @Ada now" })).toEqual([]);
   expect(
-    messageGroups({ messages: [message], searchOpen: true, searchQuery: "Ask @Ada now" }),
-  ).toEqual([]);
-  expect(
-    messageGroups({ messages: [message], searchOpen: true, searchQuery: "@**Ada** now" }),
-  ).toHaveLength(1);
+    messagesOf(messageGroups({ messages, searchOpen: true, searchQuery: "@**Ada** now" })),
+  ).toEqual(messages);
 });
 
 it("searches recovered Markdown with the document rendering budget", () => {

@@ -1,9 +1,14 @@
 import { asNonArrayRecord } from "@openclaw/normalization-core/record-coerce";
+import type { MarkdownRenderOptions } from "../../../components/markdown-render-options.ts";
 import { t } from "../../../i18n/index.ts";
 import { registerChatComposerEnglish } from "../../../i18n/locales/en-chat-composer.ts";
 import { registerChatMediaEnglish } from "../../../i18n/locales/en-chat-media.ts";
 import { formatBytes } from "../../../lib/agents/display.ts";
 import type { MessageContentItem, MessageImageSource } from "../../../lib/chat/chat-types.ts";
+import {
+  type ChatMessageRenderPreparation,
+  resolveMessageDisplayMarkdown,
+} from "../../../lib/chat/message-display.ts";
 import { readTranscriptMediaEntries } from "../../../lib/chat/message-extract.ts";
 import { normalizeMessage } from "../../../lib/chat/message-normalizer.ts";
 import {
@@ -284,6 +289,57 @@ export function projectMessageMedia(message: unknown, content: readonly MessageC
     supplementalAttachments,
     expiredPairingQrCount,
     nextPairingQrExpiresAt,
+  };
+}
+
+/** Slot preparation is pure; offscreen warming must not mount media resources. */
+export function prepareMarkdownMediaSource(
+  prepared: Pick<ChatMessageRenderPreparation, "message" | "normalizedMessage">,
+  content: readonly ProjectedMessageContent[],
+  options: MarkdownRenderOptions,
+) {
+  const text = content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n");
+  let prefix = "OPENCLAWMEDIASLOT";
+  while (text.includes(prefix)) {
+    prefix += "X";
+  }
+  const items: Exclude<ProjectedMessageContent, { type: "text" }>[] = [];
+  const slotted = content
+    .map((item) => {
+      if (item.type === "text") {
+        return item.text;
+      }
+      items.push(item);
+      return `${prefix}${items.length - 1}END`;
+    })
+    .join("\n");
+  const markdown = resolveMessageDisplayMarkdown(prepared.message, {
+    ...prepared.normalizedMessage,
+    content: [{ type: "text", text: slotted }],
+  });
+  let markdownOptions = options;
+  if (items.length && options.humanMentions?.length) {
+    // Selections use the flattened transcript's UTF-16 offsets. Each inserted slot
+    // adds its marker and a newline before the next run of text.
+    const slots = markdown.matchAll(new RegExp(prefix + "\\d+END\\n?", "g"));
+    let slot = slots.next().value;
+    let added = 0;
+    const humanMentions = options.humanMentions.map((mention) => {
+      while (slot && slot.index <= mention.start + added) {
+        added += slot[0].length;
+        slot = slots.next().value;
+      }
+      return added
+        ? { ...mention, start: mention.start + added, end: mention.end + added }
+        : mention;
+    });
+    markdownOptions = { ...options, humanMentions };
+  }
+  return {
+    markdown,
+    options: markdownOptions,
+    prefix,
+    items,
   };
 }
 
