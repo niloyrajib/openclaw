@@ -1053,7 +1053,7 @@ var External = [
     /(^profileId$|^projectPath$)/u,
     /(^environmentId$|^preparationKey$|^reused$)/u,
     /(^environmentId$|^force$)/u,
-    /(^runtimeId$|^projection$|^includeDesktopSetup$|^includePreparedDetails$)/u,
+    /(^runtimeId$|^projection$|^includeDesktopSetup$|^includePreparedDetails$|^includeProfiles$)/u,
     /(^environmentId$|^includePreparedDetails$)/u,
     /(^environmentId$)/u,
     /(^environmentId$|^port$|^title$|^description$|^path$)/u,
@@ -9322,7 +9322,10 @@ var External = [
       check_64(value.includeDesktopSetup)) &&
     (value.includePreparedDetails === void 0 ||
       !("includePreparedDetails" in value) ||
-      check_64(value.includePreparedDetails)),
+      check_64(value.includePreparedDetails)) &&
+    (value.includeProfiles === void 0 ||
+      !("includeProfiles" in value) ||
+      check_64(value.includeProfiles)),
   check_1348 = (value) => typeof value == "string" && value === "profiles",
   check_1349 = (value) => check_208(value),
   check_1350 = (value) => check_1351(value),
