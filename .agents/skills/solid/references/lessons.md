@@ -93,6 +93,6 @@ The [rc.17 and rc.18 changelogs](https://github.com/solidjs/solid/tree/225014bf8
 ## Process
 
 - **Small PRs land; big ones stall.** A focused 193-line lifecycle PR landed in about 22 minutes. The primitives PR (+7.9K lines) took nine hours of CI repair and blocked nine lanes. Split shared foundations from consumers.
-- **Ports grow unless you push back.** First migration drafts came in 7% to nearly 3x larger than the replaced implementation (formatter-expanded JSX, wrapper layers, defensive branches). Ask for net LOC at or below the original and explain any growth.
+- **Ports grow unless you push back.** First migration drafts came in 7% to nearly 3x larger than the replaced implementation (formatter-expanded JSX, wrapper layers, defensive branches). Remove wrappers and defensive branches that have no distinct behavior.
 - **Attribute, don't stop.** Read PR CI failure classification before attribution. Matching-signature pre-existing: record + continue under landing rule. Job-name-only: compare failed tests with main run. New/unknown: investigate; `pnpm test:ci-failed <pr>` selects failed local proof, never whole merge-base suite.
 - **Startup bytes vary by machine.** Compare the merge base and the head on the same host before blaming a change.
