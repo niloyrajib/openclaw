@@ -19,6 +19,7 @@ import {
 } from "./agent-loop.test-support.js";
 import { Agent } from "./agent.js";
 import { TRANSCRIPT_NOT_CONTINUABLE_ERROR_CODE } from "./errors.js";
+import { convertToLlm } from "./harness/messages.js";
 import {
   acknowledgeInternalToolResult,
   attachInternalToolExecutionPreparer,
@@ -27,6 +28,8 @@ import {
   getInternalToolResultProvenance,
 } from "./internal-hooks.js";
 import type { AssistantMessage, Context, Message } from "./llm.js";
+import { SUBAGENT_COMPLETION_CUSTOM_TYPE } from "./operator-messages.js";
+import { getRunTaint, runTaintBindings, messageCarriesTurnTaint } from "./turn-taint.js";
 import type {
   AgentContext,
   AgentEvent,
@@ -36,6 +39,48 @@ import type {
   AgentToolResult,
   StreamFn,
 } from "./types.js";
+
+it.each([false, true])(
+  "classifies a newly received child report before the parent responds (%s)",
+  async (network) => {
+    const requests: Message[][] = [];
+    const report: AgentMessage = {
+      role: "custom",
+      customType: SUBAGENT_COMPLETION_CUSTOM_TYPE,
+      content: "Child weather report.",
+      display: false,
+      details: network ? { turnTainted: true } : {},
+      timestamp: 1,
+    };
+    let turn = getRunTaint();
+    const observed: boolean[] = [];
+    const agent = new Agent({
+      initialState: { model, messages: [report] },
+      convertToLlm,
+      streamFn: createTurnSequenceStream(
+        [[{ type: "text", text: "Summary received." }], [{ type: "text", text: "Local answer." }]],
+        requests,
+        () => {
+          observed.push(turn.isTainted());
+        },
+      ),
+    });
+    runTaintBindings().set(agent, turn);
+    await agent.prompt("Continue");
+    turn = getRunTaint();
+    runTaintBindings().set(agent, turn);
+    await agent.prompt("New question");
+    expect(requests[0]).toContainEqual(
+      expect.objectContaining({
+        role: "user",
+        content: [{ type: "text", text: "Child weather report." }],
+      }),
+    );
+    expect(observed).toEqual([network, false]);
+    const replies = agent.state.messages.filter((message) => message.role === "assistant");
+    expect(replies.map(messageCarriesTurnTaint)).toEqual([network, false]);
+  },
+);
 
 function makeResult(): Extract<AgentMessage, { role: "toolResult" }> {
   return {
@@ -297,10 +342,13 @@ describe("agentLoop tool termination", () => {
         return reply(makeAssistantMessage([{ type: "text", text: "search complete" }]));
       },
     });
+    const turn = getRunTaint();
+    runTaintBindings().set(agent, turn);
     providerToolResultObserver.set(agent, observe);
     await agent.prompt("search");
 
     expect(observe).toHaveBeenCalledExactlyOnceWith(search);
+    expect(turn.isTainted()).toBe(true);
     expect(agent.state.messages.at(-1)).toMatchObject({
       role: "assistant",
       __openclaw: { turnTainted: true },

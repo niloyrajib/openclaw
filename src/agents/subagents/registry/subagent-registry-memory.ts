@@ -37,7 +37,10 @@ import {
 } from "./subagent-registry-work-index.js";
 import { bindSubagentRunRecord } from "./subagent-registry.store.codec.js";
 import type { SubagentRunSqliteRow } from "./subagent-registry.store.row.js";
-import type { SubagentRunRecord } from "./subagent-registry.types.js";
+import type {
+  SubagentRunRecord,
+  SubagentRunWithResultProvenance,
+} from "./subagent-registry.types.js";
 import { isSubagentPausedByYield } from "./subagent-requester-turn-custody.js";
 import {
   getSubagentRunRuntimeKey,
@@ -106,7 +109,7 @@ export function compactSubagentRunForMemory(entry: SubagentRunRecord): SubagentR
 /** Hydrate only payload fields: the resident row still owns current lifecycle facts. */
 export function restoreSubagentRunPayload(
   resident: SubagentRunRecord,
-  full: SubagentRunRecord,
+  full: SubagentRunWithResultProvenance,
 ): SubagentRunRecord {
   if (!isSubagentRunPayloadEvicted(resident)) {
     return immutableSubagentRun(resident);
@@ -122,7 +125,9 @@ export function restoreSubagentRunPayload(
           completion: {
             ...resident.completion,
             resultText: full.completion?.resultText,
+            resultTurnTainted: full.completion?.resultTurnTainted,
             fallbackResultText: full.completion?.fallbackResultText,
+            fallbackResultTurnTainted: full.completion?.fallbackResultTurnTainted,
             terminalReply: full.completion?.terminalReply,
           },
         }

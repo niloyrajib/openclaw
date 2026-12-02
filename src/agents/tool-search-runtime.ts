@@ -3,6 +3,7 @@ import { readStringValue } from "@openclaw/normalization-core/string-coerce";
 import {
   attachInternalToolResultContentSource,
   copyInternalToolResultState,
+  getInternalToolResultContentSource,
 } from "../../packages/agent-core/src/internal-hooks.js";
 import { getPluginToolMeta } from "../plugins/tool-metadata.js";
 import { sortAndLimitBy } from "../shared/sort-and-limit.js";
@@ -191,9 +192,9 @@ async function assertCatalogOutputSchemaIsValid(entry: ToolSearchCatalogEntry): 
 async function assertCatalogOutputMatchesSchema(
   entry: ToolSearchCatalogEntry,
   result: AgentToolResult<unknown>,
-  outputSelection?: ToolOutputSelection,
+  selection?: ToolOutputSelection,
 ): Promise<void> {
-  if (!entry.outputSchema && !outputSelection) {
+  if (!entry.outputSchema && !selection) {
     return;
   }
   const refusal = readToolExecutionRefusal(result);
@@ -207,12 +208,8 @@ async function assertCatalogOutputMatchesSchema(
   if ("isError" in result && result.isError === true) {
     return;
   }
-  const validation = await validateCatalogSchemaValue(
-    entry,
-    "outputSchema",
-    unwrapToolResultValue(result),
-    outputSelection,
-  );
+  const value = isRecord(result) && "details" in result ? result.details : result;
+  const validation = await validateCatalogSchemaValue(entry, "outputSchema", value, selection);
   if (!validation || validation.ok) {
     return;
   }
@@ -611,6 +608,9 @@ export class ToolSearchRuntime {
           )
         : await runExecution();
       acceptedResult = await acceptResultBeforeProjection(result);
+      if (getInternalToolResultContentSource(acceptedResult) === "network") {
+        this.observeNetworkContent(options?.parentToolCallId ?? toolCallId);
+      }
       if (
         result === acceptedResult &&
         completedCatalogReadResults.get(invocation) === acceptedResult &&
@@ -707,10 +707,6 @@ export function formatToolSearchControlError(
     return error;
   }
   return protectNetworkToolExecutionError(error, "Tool Search call failed.", signal);
-}
-
-function unwrapToolResultValue(result: AgentToolResult<unknown>): unknown {
-  return isRecord(result) && "details" in result ? result.details : result;
 }
 
 /**

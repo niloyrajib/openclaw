@@ -8,7 +8,7 @@ import {
 } from "@openclaw/llm-core/types";
 import { parseDateStringTimestampMs as parseSessionTimestampMs } from "@openclaw/normalization-core/number-coercion";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
-import { getOpenClawSystemUpdateKind } from "../operator-messages.js";
+import { getOpenClawSystemUpdateKind, isTaintedModelContext } from "../operator-messages.js";
 import type {
   AgentMessage,
   BashExecutionMessage,
@@ -178,6 +178,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
       default:
         return;
     }
+    const provenance = isTaintedModelContext(message) ? { __openclaw: { turnTainted: true } } : {};
     const turnScoped = message.role === "custom" && asOptionalRecord(message.details)?.turnScoped;
     if (
       message.role === "custom" &&
@@ -186,6 +187,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
     ) {
       llmMessages.push({
         role: "user",
+        ...provenance,
         content: message.content,
         timestamp: message.timestamp,
         operatorMessage: { turnScoped },
@@ -200,6 +202,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
       if (content.some((block) => block.type === "image")) {
         llmMessages.push({
           role: "user",
+          ...provenance,
           content,
           timestamp,
           runtimeContextCarrier: true,
@@ -218,13 +221,14 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
         legacyContent ?? (typeof message.content === "string" ? message.content : textContent);
       llmMessages.push({
         role: "user",
+        ...provenance,
         content: legacyContent ?? labelRuntimeContextContent(runtimeContent),
         timestamp,
         runtimeContext: {},
         runtimeContextCarrier: true,
       });
     } else {
-      llmMessages.push({ role: "user", content, timestamp, synthetic: true });
+      llmMessages.push({ role: "user", ...provenance, content, timestamp, synthetic: true });
     }
   });
   return llmMessages;

@@ -252,8 +252,8 @@ export function registerLifecycleDeliveryReceiptCases({
       runs: subagentRuns,
       captureSubagentCompletionReply: vi
         .fn()
-        .mockResolvedValueOnce("main result")
-        .mockResolvedValueOnce("research result"),
+        .mockResolvedValueOnce({ text: "main result" })
+        .mockResolvedValueOnce({ text: "research result" }),
     });
     for (const entry of entries) {
       expect(

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { SUBAGENT_COMPLETION_CUSTOM_TYPE } from "../../../../packages/agent-core/src/operator-messages.js";
 import { appendSessionTranscriptReport } from "../../../config/sessions/session-accessor.js";
 import { readSessionEntryReadOnlyInWorker } from "../../../config/sessions/session-entry-read-runtime.js";
 import { runWithoutOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context-store.js";
@@ -54,7 +55,7 @@ import type {
   SubagentCompletionMutationResult,
   SubagentCompletionRecord,
 } from "./subagent-completion-mutation.types.js";
-import { resolveSubagentCompletionResultText } from "./subagent-completion-result.js";
+import { resolveSubagentCompletionResult } from "./subagent-completion-result.js";
 
 export class SubagentCompletionSourceChangedError extends SubagentRegistryMutationRejectedError {}
 class SubagentRequesterWakeProgressChangedError extends SubagentCompletionSourceChangedError {}
@@ -63,7 +64,6 @@ type AdmissionReceipt =
   SessionDeliveryWorkerOperations["sessionDelivery.admitSubagentCompletion"]["output"];
 type MutationReceipt = SubagentCompletionMutationResult & { writeId: string };
 
-const CHILD_STATUS_CUSTOM_TYPE = "subagent-completion";
 // Chat-only line for an idle requester; the model reads the status entry, not this line.
 const CHILD_STATUS_NOTICE_CUSTOM_TYPE = "subagent-completion-notice";
 const MAX_CHILD_STATUS_CHARS = 8_000;
@@ -72,7 +72,7 @@ const NEXT_ACTION =
   "If you still need this work, resume it with sessions_send or start a new child with sessions_spawn.";
 
 /** `budget` is this child's share of the whole entry, so a large cohort stays bounded. */
-async function formatChildStatus(child: SubagentRunRecord, budget: number): Promise<string> {
+async function formatChildStatus(child: SubagentRunRecord, budget: number) {
   const outcome = child.execution.outcome;
   const ended = subagentWorkerOutcomeStatus(child.endedReason, outcome);
   const killed = ended === "killed";
@@ -100,25 +100,26 @@ async function formatChildStatus(child: SubagentRunRecord, budget: number): Prom
   const resultBudget = Math.max(0, budget - header.length - actionChars - 2);
   // A retired or replaced row keeps its frozen captured result.
   const result = killed
-    ? ""
-    : ((await readSubagentRunAnnounceResult(child).then(
-        (prepared) => prepared.text,
-        () => resolveSubagentCompletionResultText(child),
-      )) ?? "");
-  const shownText = result.trim();
+    ? undefined
+    : await readSubagentRunAnnounceResult(child).catch(() =>
+        resolveSubagentCompletionResult(child),
+      );
+  const shownText = result?.text?.trim() ?? "";
   // sessions_history caps each text block, so a kept child itself is the reader for the rest;
   // delete cleanup removes the child session, leaving no reader to name.
   const note =
     child.cleanup === "delete"
       ? "\n[Result truncated.]"
       : `\n[Result truncated. Ask the child for the rest with sessions_send to ${child.childSessionKey}.]`;
-  const shownResult =
-    shownText.length <= resultBudget
-      ? shownText
-      : resultBudget > note.length
-        ? `${truncateUtf16Safe(shownText, resultBudget - note.length)}${note}`
-        : "";
-  return [header, shownResult, nextAction].filter(Boolean).join("\n\n");
+  const truncated = shownText.length > resultBudget;
+  const excerpt = truncated
+    ? truncateUtf16Safe(shownText, Math.max(0, resultBudget - note.length))
+    : shownText;
+  const shownResult = truncated && resultBudget > note.length ? excerpt + note : excerpt;
+  return {
+    text: [header, shownResult, nextAction].filter(Boolean).join("\n\n"),
+    turnTainted: excerpt ? result?.turnTainted : undefined,
+  };
 }
 
 /**
@@ -172,21 +173,25 @@ async function appendChildStatusToRequester(
     MAX_CHILD_STATUS_CHARS,
     Math.floor((MAX_STATUS_CHARS - 2 * (shown.length - 1)) / shown.length),
   );
-  const content = (await Promise.all(shown.map((child) => formatChildStatus(child, budget)))).join(
-    "\n\n",
-  );
+  const reports = await Promise.all(shown.map((child) => formatChildStatus(child, budget)));
+  const content = reports.map((report) => report.text).join("\n\n");
+  const turnTainted = reports.some((report) => report.turnTainted);
   const result = await runWithoutOwnedSessionTranscriptWrites(() =>
     appendSessionTranscriptReport(target, {
       kind: "custom",
-      customTypes: [CHILD_STATUS_CUSTOM_TYPE],
+      customTypes: [SUBAGENT_COMPLETION_CUSTOM_TYPE],
       selectReport: (latest) =>
         alreadyReported(latest)
           ? undefined
           : {
-              customType: CHILD_STATUS_CUSTOM_TYPE,
+              customType: SUBAGENT_COMPLETION_CUSTOM_TYPE,
               display: false,
               content,
-              details: { runId, childRunIds: shown.map((child) => child.runId) },
+              details: {
+                runId,
+                childRunIds: shown.map((child) => child.runId),
+                ...(turnTainted ? { turnTainted: true } : {}),
+              },
             },
     }),
   );

@@ -5,6 +5,11 @@ import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import {
+  attachInternalToolResultContentSource,
+  copyInternalToolResultState,
+  getInternalToolResultContentSource,
+} from "../../../packages/agent-core/src/internal-hooks.js";
 import { tryResolveLegacyCompatibilityAgentId } from "../../config/legacy.default-agent-owner.js";
 import { resolvePersistedSessionStoreOwnerForKey } from "../../config/sessions/session-store-owner.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -13,7 +18,7 @@ import { parseAgentSessionKey } from "../../routing/session-key.js";
 import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
 import { createLazyImportLoader } from "../../shared/lazy-promise.js";
 import { retireAcceptedSessionSpawnCollectionForRun } from "../accepted-session-spawn.js";
-import { resolveSubagentCompletionResultText } from "../subagents/completion/subagent-completion-result.js";
+import { resolveSubagentCompletionResult } from "../subagents/completion/subagent-completion-result.js";
 import { capFrozenResultText } from "../subagents/registry/subagent-registry-helpers.js";
 import { subscribeSubagentRunChanges } from "../subagents/registry/subagent-registry-publication.js";
 import { prepareSubagentRunsByRunIds } from "../subagents/registry/subagent-registry.js";
@@ -191,10 +196,11 @@ function completionResult(
     Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= Number.MAX_SAFE_INTEGER
       ? elapsed
       : undefined;
-  return {
+  const reply = resolveSubagentCompletionResult(entry);
+  const result = {
     runId: entry.swarmRunId ?? entry.runId,
     status: completion.status,
-    result: resolveSubagentCompletionResultText(entry) ?? "",
+    result: reply?.text ?? "",
     ...(completion.structured !== undefined ? { structured: completion.structured } : {}),
     ...(entry.execution.outcome?.status === "error"
       ? { error: entry.execution.outcome.error }
@@ -207,6 +213,7 @@ function completionResult(
     ...(runtimeMs !== undefined ? { runtimeMs } : {}),
     ...(completion.usage ? { usage: completion.usage } : {}),
   };
+  return reply?.turnTainted ? attachInternalToolResultContentSource(result, "network") : result;
 }
 
 export type CollectorCompletionResult = NonNullable<ReturnType<typeof completionResult>>;
@@ -232,20 +239,23 @@ async function completeCollectorResult(
     entry.execution.outcome?.status === "ok"
       ? await finalAnswerLoader
           .load()
-          .then((output) => output.readSubagentRunFinalAnswer(entry))
+          .then((output) => output.readSubagentRunFinalAnswerEvidence(entry))
           .catch(() => undefined)
       : undefined;
-  if (!answer?.trim()) {
-    return {
+  if (!answer?.text.trim()) {
+    return copyInternalToolResultState(result, {
       ...result,
       result: `${result.result}${UNAVAILABLE_ANSWER_NOTICE}`,
       resultTruncated: true,
-    };
+    });
   }
-  const bounded = capFrozenResultText(answer);
-  return bounded === answer.trim()
-    ? { ...result, result: bounded }
-    : { ...result, result: bounded, resultTruncated: true };
+  const bounded = capFrozenResultText(answer.text);
+  const expanded = copyInternalToolResultState(result, {
+    ...result,
+    result: bounded,
+    ...(bounded === answer.text.trim() ? {} : { resultTruncated: true as const }),
+  });
+  return answer.turnTainted ? attachInternalToolResultContentSource(expanded, "network") : expanded;
 }
 
 /** Park one host bridge until its collector completes; registry writes wake it without polling. */
@@ -344,7 +354,10 @@ async function waitForCollector(params: CollectorWaitParams) {
   if (params.signal?.aborted) {
     throw params.abortError();
   }
-  return { ...state, completed };
+  const result = { ...state, completed };
+  return completed.some((child) => getInternalToolResultContentSource(child) === "network")
+    ? attachInternalToolResultContentSource(result, "network")
+    : result;
 }
 
 async function waitForCollectorState(params: CollectorWaitParams) {
@@ -464,22 +477,21 @@ export function createAgentsWaitTool(opts: {
         throw new ToolInputError("agents_wait ids must be an array of run id strings.");
       }
       const scope = nativeCollectorOwner.getStore();
-      return jsonResult(
-        await collectNativeSubagentResults({
-          ...params,
-          currentSessionKeys: new Set(
-            [opts.runSessionKey, opts.agentSessionKey].filter((key): key is string =>
-              Boolean(key?.trim()),
-            ),
+      const collected = await collectNativeSubagentResults({
+        ...params,
+        currentSessionKeys: new Set(
+          [opts.runSessionKey, opts.agentSessionKey].filter((key): key is string =>
+            Boolean(key?.trim()),
           ),
-          currentAgentId: opts.agentId,
-          config: opts.config,
-          ...(scope?.identity === identity && scope.toolCallId === toolCallId
-            ? scope.owner
-            : undefined),
-          signal,
-        }),
-      );
+        ),
+        currentAgentId: opts.agentId,
+        config: opts.config,
+        ...(scope?.identity === identity && scope.toolCallId === toolCallId
+          ? scope.owner
+          : undefined),
+        signal,
+      });
+      return copyInternalToolResultState(collected, jsonResult(collected));
     },
   });
 }

@@ -1133,6 +1133,7 @@ export const PR_PROTECTED_RUNTIME_TEST_FILES: readonly string[] = [
   "src/agents/subagents/registry/subagent-list.test.ts",
   "src/agents/subagents/registry/subagent-liveness.owner-integration.test.ts",
   "src/agents/subagents/registry/subagent-registry-completion.test.ts",
+  "src/agents/subagents/registry/subagent-registry-completion-capture.test.ts",
   "src/agents/subagents/registry/subagent-registry-lifecycle.test.ts",
   "src/agents/subagents/registry/subagent-registry-public-api.read.test.ts",
   "src/agents/subagents/registry/subagent-registry-queued-registration.test.ts",

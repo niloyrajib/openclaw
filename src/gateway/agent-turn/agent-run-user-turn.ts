@@ -37,6 +37,7 @@ import {
   settleUserTurnPendingInput,
 } from "../../sessions/user-turn-transcript-processing.js";
 import {
+  buildPersistedUserTurnMessage,
   buildRunUserTurnIdempotencyKey,
   createUserTurnTranscriptRecorder,
   type UserTurnTranscriptRecorder,
@@ -151,6 +152,7 @@ export async function prepareAgentRunUserTurn(params: {
   privateCompletion?: true;
   replyExpectation?: ReplyExpectation;
   settleWakeReplay?: RequesterSettleWakeReplay;
+  turnTainted?: true;
   subagentCompletions?: readonly SubagentCompletion[];
   abortSignal?: AbortSignal;
   getAbortStopReason?: () => string;
@@ -327,6 +329,7 @@ export async function prepareAgentRunUserTurn(params: {
         };
       };
       const completionTarget = trackRequesterCompletion ? await resolveTarget() : undefined;
+      let turnTainted = params.turnTainted === true;
       const senderFields = gatewayClientSenderFields(params.client);
       if (completionTarget) {
         const submitted = await readSessionSubmittedInput(
@@ -336,6 +339,8 @@ export async function prepareAgentRunUserTurn(params: {
         params.assertCurrent();
         const sender = senderFields.sender;
         const metadata = submitted?.["__openclaw"];
+        // Restore the exact accepted input before the pending owner compares its full request hash.
+        turnTainted ||= metadata?.turnTainted === true;
         const acceptedOrigin = metadata?.requesterOrigin;
         // Restart re-admits the operator, but has no tool caller to carry the original channel facts.
         if (
@@ -390,6 +395,7 @@ export async function prepareAgentRunUserTurn(params: {
         trackInputCompletion: trackRequesterCompletion || peerDelivery !== undefined,
         pendingInputReplaySourceSessionKeys: settleWakeReplay?.sourceSessionKeys,
         input,
+        message: buildPersistedUserTurnMessage(input, turnTainted),
         target: trackRequesterCompletion
           ? () => {
               params.assertCurrent();

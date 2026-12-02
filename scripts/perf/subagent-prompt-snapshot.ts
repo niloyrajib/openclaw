@@ -56,7 +56,8 @@ await withOpenClawTestState({ scenario: "minimal" }, async () => {
   }
   persistRegistryFixture(rows);
   await restoreSubagentRunsFromDisk({ runs: subagentRuns });
-  const prepare = () => buildActiveSubagentRuntimeContext({ cfg, controllerSessionKey });
+  const prepare = async () =>
+    (await buildActiveSubagentRuntimeContext({ cfg, controllerSessionKey }))?.text;
   const coldCpu = process.threadCpuUsage();
   const coldStart = performance.now();
   const expected = await prepare();

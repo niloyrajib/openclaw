@@ -38,7 +38,7 @@ import type { GatewayRequestOptions } from "../server-methods/types.js";
 import { validateGatewayMethodParams } from "../server-methods/validation.js";
 import { runWithGatewayObservationScope } from "../server-request-lifecycle.js";
 import type {
-  InternalAgentTurnDispatchOptions,
+  HostAgentTurnDispatchOptions,
   InternalAgentTurnFacade,
   InternalAgentTurnPrincipalOptions,
 } from "./internal-facade.types.js";
@@ -70,7 +70,7 @@ export function createInternalAgentTurnFacade(
 
   const dispatchRaw = async (
     request: AgentRunRequest,
-    dispatchOptions: InternalAgentTurnDispatchOptions = {},
+    dispatchOptions: HostAgentTurnDispatchOptions = {},
   ): Promise<GatewayMethodDispatchResponse> => {
     const method = "agent";
     throwIfGatewayDispatchAborted(method, dispatchOptions.signal);
@@ -353,6 +353,7 @@ export function createInternalAgentTurnFacade(
                 privateCompletion: dispatchOptions.privateCompletion,
                 replyExpectation: dispatchOptions.replyExpectation,
                 settleWakeReplay: dispatchOptions.settleWakeReplay,
+                turnTainted: dispatchOptions.turnTainted,
                 subagentCompletions: dispatchOptions.subagentCompletions,
               });
             },
@@ -435,7 +436,7 @@ export function createInternalAgentTurnFacade(
 
   const dispatch = async <T = unknown>(
     request: AgentRunRequest,
-    dispatchOptions: InternalAgentTurnDispatchOptions | number = {},
+    dispatchOptions: HostAgentTurnDispatchOptions | number = {},
   ): Promise<T> => {
     const normalizedOptions =
       typeof dispatchOptions === "number" ? { timeoutMs: dispatchOptions } : dispatchOptions;

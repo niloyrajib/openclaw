@@ -611,6 +611,7 @@ it.each([
       });
     const params = makeTurnParams(target, "Retained private result", runId, {
       privateCompletion: true,
+      turnTainted: true,
       request: {
         expectedExistingSessionId: sessionId,
         deliver: false,
@@ -624,7 +625,11 @@ it.each([
     });
     await withTurn(params, async (recorder) => {
       const input = expectDefined(recorder.getPendingInputMessage?.(), "accepted input");
-      expect(input["__openclaw"]).toMatchObject({ senderId: profile.id, senderIsOwner: false });
+      expect(input["__openclaw"]).toMatchObject({
+        senderId: profile.id,
+        senderIsOwner: false,
+        turnTainted: true,
+      });
       if (originalName === null) {
         expect(input["__openclaw"]).not.toHaveProperty("senderName");
       } else {
@@ -633,6 +638,7 @@ it.each([
       const { profile: renamed } = await rename("Renamed requester");
       const retryParams = {
         ...params,
+        turnTainted: undefined,
         client: clientFor(renamed.displayName, profile.id, restored),
       };
       expect(recorder.getPendingInputMessage?.()).toEqual(input);

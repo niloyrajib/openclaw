@@ -17,6 +17,7 @@ import { isSilentAssistantTranscriptMessage } from "../../../shared/chat-message
 import { isContractToolCallBlock, readToolCallName } from "../../../shared/tool-block-contract.js";
 import { sleep } from "../../../utils/sleep.js";
 import { extractStoredAssistantText } from "../../tools/chat-history-text.js";
+import type { SubagentOutput } from "../completion/subagent-completion-result.js";
 import { resolveSubagentChildAgentId } from "../registry/subagent-child-owner-match.js";
 import { subagentRuns } from "../registry/subagent-registry-memory.js";
 import type { SubagentRunReadRecord } from "../registry/subagent-registry-read.types.js";
@@ -68,7 +69,7 @@ function readStructuredToolPayload(content: unknown): Record<string, unknown> | 
 const FAST_TEST_RETRY_INTERVAL_MS = 8;
 
 type SubagentOutputSnapshot = {
-  latestText?: string;
+  latestOutput?: SubagentOutput;
   latestToolCallCount?: number;
   waitingForContinuation?: boolean;
 };
@@ -95,6 +96,17 @@ export function withSubagentOutcomeTiming(
   return { ...outcome, ...nextTiming };
 }
 
+function readAssistantOutput(message: Record<string, unknown>): SubagentOutput | undefined {
+  const text = extractStoredAssistantText(message)?.trim();
+  if (!text) {
+    return undefined;
+  }
+  return {
+    text,
+    turnTainted: asOptionalRecord(message["__openclaw"])?.turnTainted === true || undefined,
+  };
+}
+
 function summarizeSubagentOutputHistory(
   messages: Array<unknown>,
   completedCollectorTurn = false,
@@ -110,7 +122,7 @@ function summarizeSubagentOutputHistory(
     if (role === "user" || (isRecord(provenance) && provenance.kind === "inter_session")) {
       // A fresh input owns a new turn; never announce an older turn's reply
       // when the current run fails or completes without visible output.
-      snapshot.latestText = undefined;
+      snapshot.latestOutput = undefined;
       snapshot.latestToolCallCount = undefined;
       snapshot.waitingForContinuation = false;
       previousAssistantCalledYield = false;
@@ -138,16 +150,14 @@ function summarizeSubagentOutputHistory(
         snapshot.latestToolCallCount = undefined;
       }
       if (isSilentAssistantTranscriptMessage(message)) {
-        snapshot.latestText = undefined;
+        snapshot.latestOutput = undefined;
         continue;
       }
       if (previousAssistantCalledYield) {
         // A completed collector cannot resume: its yield closes this execution.
         // Ordinary subagents still wait rather than treating commentary as a result.
         // An empty yield is not permission to reuse an earlier assistant reply.
-        snapshot.latestText = completedCollectorTurn
-          ? extractStoredAssistantText(message)?.trim() || undefined
-          : undefined;
+        snapshot.latestOutput = completedCollectorTurn ? readAssistantOutput(record) : undefined;
         continue;
       }
       const toolCalls = record.toolCalls ?? record.tool_calls;
@@ -159,13 +169,13 @@ function summarizeSubagentOutputHistory(
         // Any assistant tool call proves this was an intermediate turn. Do not
         // retain commentary from this message or an earlier assistant message
         // as the run's final result if execution ends before the next reply.
-        snapshot.latestText = undefined;
+        snapshot.latestOutput = undefined;
         snapshot.latestToolCallCount = (snapshot.latestToolCallCount ?? 0) + toolCallCount;
         continue;
       }
-      const text = extractStoredAssistantText(message)?.trim();
-      if (text) {
-        snapshot.latestText = text;
+      const output = readAssistantOutput(record);
+      if (output) {
+        snapshot.latestOutput = output;
       }
       continue;
     }
@@ -179,7 +189,7 @@ function summarizeSubagentOutputHistory(
             readStructuredToolPayload(record.content)?.status === "yielded")))
     ) {
       if (!completedCollectorTurn) {
-        snapshot.latestText = undefined;
+        snapshot.latestOutput = undefined;
       }
       snapshot.waitingForContinuation = true;
       previousAssistantCalledYield = false;
@@ -198,7 +208,7 @@ export async function readSubagentOutput(
     sessionTarget?: SessionTranscriptRuntimeTarget;
     completedCollectorTurn?: { startedAt: number; endedAt: number };
   },
-): Promise<string | undefined> {
+): Promise<SubagentOutput | undefined> {
   const agentId =
     options?.sessionTarget?.agentId ??
     resolveSubagentChildAgentId({
@@ -254,13 +264,13 @@ export async function readSubagentOutput(
   if (snapshot.waitingForContinuation && !collectorTurn) {
     return undefined;
   }
-  if (snapshot.latestText) {
-    return snapshot.latestText;
+  if (snapshot.latestOutput) {
+    return snapshot.latestOutput;
   }
   // Tool activity is partial-progress evidence only for a timed-out run. It is
   // not authoritative completion output when producer terminal facts are absent.
   if (outcome?.status === "timeout" && (snapshot.latestToolCallCount ?? 0) > 0) {
-    return `${snapshot.latestToolCallCount} tool call(s) made without visible output.`;
+    return { text: `${snapshot.latestToolCallCount} tool call(s) made without visible output.` };
   }
   return undefined;
 }
@@ -268,8 +278,8 @@ export async function readSubagentOutput(
 async function readOutputWithRetry(
   maxWaitMs: number,
   retryIntervalMs: number,
-  readOutput: () => Promise<string | undefined>,
-): Promise<string | undefined> {
+  readOutput: () => Promise<SubagentOutput | undefined>,
+): Promise<SubagentOutput | undefined> {
   const waitMs = Math.max(0, Math.min(maxWaitMs, 15_000));
   if (!(waitMs > 0)) {
     return undefined;
@@ -277,7 +287,7 @@ async function readOutputWithRetry(
   const deadlineAt = performance.now() + waitMs;
   for (;;) {
     const result = await readOutput();
-    if (result?.trim()) {
+    if (result) {
       return result;
     }
     const remainingMs = deadlineAt - performance.now();
@@ -293,7 +303,7 @@ export async function readLatestSubagentOutputWithRetry(params: {
   childAgentId?: string;
   maxWaitMs: number;
   outcome?: SubagentRunOutcome;
-}): Promise<string | undefined> {
+}): Promise<SubagentOutput | undefined> {
   return await readOutputWithRetry(
     params.maxWaitMs,
     isFastTestRuntimeEnv() ? FAST_TEST_RETRY_INTERVAL_MS : 100,
@@ -307,12 +317,12 @@ export async function readSubagentTimeoutProgress(
   maxWaitMs: number,
   outcome: SubagentRunOutcome,
   childAgentId?: string,
-): Promise<string | undefined> {
+): Promise<SubagentOutput | undefined> {
   const initial = await readSubagentOutput(sessionKey, outcome, { childAgentId });
-  const progress = initial?.trim()
-    ? initial
-    : await readLatestSubagentOutputWithRetry({ sessionKey, childAgentId, maxWaitMs, outcome });
-  return progress;
+  return (
+    initial ??
+    (await readLatestSubagentOutputWithRetry({ sessionKey, childAgentId, maxWaitMs, outcome }))
+  );
 }
 
 export async function captureSubagentCompletionReply(
@@ -323,7 +333,7 @@ export async function captureSubagentCompletionReply(
     sessionTarget?: SessionTranscriptRuntimeTarget;
     completedCollectorTurn?: { startedAt: number; endedAt: number };
   },
-): Promise<string | undefined> {
+): Promise<SubagentOutput | undefined> {
   const waitForReply = options?.waitForReply;
   const maxWaitMs = isFastTestRuntimeEnv() ? 50 : 1_500;
   const retryIntervalMs = isFastTestRuntimeEnv() ? FAST_TEST_RETRY_INTERVAL_MS : 100;
@@ -333,7 +343,7 @@ export async function captureSubagentCompletionReply(
       completedCollectorTurn: options?.completedCollectorTurn,
     });
   const immediate = await readOutput();
-  if (immediate?.trim()) {
+  if (immediate) {
     return immediate;
   }
   if (waitForReply === false) {
@@ -409,6 +419,7 @@ export async function readChildCompletionFindings(
     );
   }
   return {
+    turnTainted: results.some((result) => result.text && result.turnTainted) || undefined,
     text: buildChildCompletionFindings(
       results.map(({ child, text }) => Object.assign({}, child, { announceResult: text })),
     ),

@@ -24,7 +24,10 @@ import type {
 } from "./subagent-registry-lifecycle-context.js";
 import { getCurrentSubagentRunOwner } from "./subagent-registry-memory.js";
 import { resolveYieldedRunContinuation } from "./subagent-registry-run-pause.js";
-import type { SubagentRunRecord } from "./subagent-registry.types.js";
+import type {
+  SubagentRunRecord,
+  SubagentRunWithResultProvenance,
+} from "./subagent-registry.types.js";
 import { isSubagentPausedByYield, hasRequesterTurn } from "./subagent-requester-turn-custody.js";
 import { isSameSubagentRunOwner } from "./subagent-run-generation.js";
 import { hasSubagentRunEnded } from "./subagent-run-liveness.js";
@@ -180,20 +183,21 @@ export const hasPriorRequesterDeliveryMirror = async (
 
 export const captureSubagentRunResult = async (
   context: SubagentLifecycleCommonContext,
-  entry: SubagentRunRecord,
+  entry: SubagentRunWithResultProvenance,
   outcome: SubagentRunOutcome,
   assertCurrent: () => void,
 ) => {
   const params = context.options;
-  const result = (resultText: string | null) => ({
+  const result = (resultText: string | null, resultTurnTainted?: true) => ({
     resultText,
+    resultTurnTainted,
     capturedAt: Date.now(),
     outcome,
     transcriptTarget: entry.execution.transcriptTarget,
   });
   const currentResult = entry.completion?.resultText;
   if (currentResult !== undefined && !(entry.killReconciliation && !currentResult?.trim())) {
-    return result(currentResult);
+    return result(currentResult, entry.completion?.resultTurnTainted);
   }
   if (outcome.status === "error") {
     return result(null);
@@ -215,6 +219,7 @@ export const captureSubagentRunResult = async (
     }
   };
   let resultText: string | null;
+  let resultTurnTainted: true | undefined;
   try {
     const transcriptTarget = entry.execution.transcriptTarget;
     const agentId =
@@ -273,7 +278,8 @@ export const captureSubagentRunResult = async (
             },
           )
         : await capture(transcriptTarget?.sessionId);
-    resultText = captured?.trim() ? capFrozenResultText(captured) : null;
+    resultText = captured?.text.trim() ? capFrozenResultText(captured.text) : null;
+    resultTurnTainted = resultText ? captured?.turnTainted : undefined;
   } catch (error) {
     if (hasSqliteWorkerOutcomeUnknown(error)) {
       throw error;
@@ -288,5 +294,5 @@ export const captureSubagentRunResult = async (
     return undefined;
   }
   assertCurrent();
-  return result(resultText);
+  return result(resultText, resultTurnTainted);
 };

@@ -42,6 +42,7 @@ export async function runDescendantWake(params: {
   runTimeoutSeconds?: number;
   taskLabel: string;
   findings: string;
+  turnTainted?: true;
   announceId: string;
   prepareCurrent: () => Promise<boolean>;
   isChildSessionEffectsAllowed: () => boolean;
@@ -98,6 +99,7 @@ export async function runDescendantWake(params: {
         idempotencyKey: buildAnnounceIdempotencyKey(`${params.announceId}:wake`),
       },
       {
+        turnTainted: params.turnTainted,
         cancelOnDeadline: true,
         operatorRoleActor: { kind: "system" },
         signal: params.signal,

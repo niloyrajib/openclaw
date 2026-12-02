@@ -1,10 +1,12 @@
 import path from "node:path";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { expect, it } from "vitest";
+import { captureRuntimeConfigAsyncReader } from "../../../config/config.js";
 import {
   loadTranscriptEvents,
   replaceSessionEntry,
 } from "../../../config/sessions/session-accessor.js";
+import { readSessionTranscriptAccountingAsync } from "../../../gateway/session-transcript-readers.js";
 import { loadSubagentRegistryFromSqlite } from "../registry/subagent-registry-state.fixture.test-support.js";
 import { useCompletionDatabase } from "./completion-database.test-support.js";
 import {
@@ -46,8 +48,42 @@ async function fixture(count: number) {
     expect(typeof notice.content).toBe("string");
     return { ...notice, text: String(notice.content) };
   };
-  return { batch, readNotice };
+  return { batch, readNotice, scope };
 }
+
+it.each([false, true])(
+  "propagates the selected child source in the stored completion report (%s)",
+  async (network) => {
+    const { batch, readNotice, scope } = await fixture(1);
+    const child = batch[0]!;
+    child.completion = {
+      required: true,
+      resultText: "Collected weather summary.",
+      ...(network ? { resultTurnTainted: true } : {}),
+    };
+    armRequesterWake({ subagent: child });
+    seedSubagentCompletionOwner({ subagent: child, databaseOptions: { database: db.value } });
+    await settleRequesterCompletionBatch({
+      entries: batch,
+      outcome: { delivered: false, path: "direct" },
+    });
+
+    const notice = await readNotice();
+    expect(notice.text).toContain("Collected weather summary.");
+    if (network) {
+      expect(notice).toHaveProperty("details.turnTainted", true);
+    } else {
+      expect(notice).not.toHaveProperty("details.turnTainted");
+    }
+    await captureRuntimeConfigAsyncReader()();
+    const accounting = await readSessionTranscriptAccountingAsync(scope, {
+      includeByteSize: false,
+      includeUsage: false,
+      includeTurnTaint: true,
+    });
+    expect(accounting.turnTainted).toBe(network);
+  },
+);
 
 it("preserves captured results in model-visible requester history", async () => {
   const { batch, readNotice } = await fixture(4);

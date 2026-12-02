@@ -12,6 +12,7 @@ export type AgentTurnStartRequest = {
   /** Trusted input-owner policy; not accepted from the wire request. */
   replyExpectation?: ReplyExpectation;
   settleWakeReplay?: RequesterSettleWakeReplay;
+  turnTainted?: true;
   subagentCompletions?: readonly SubagentCompletion[];
   assertAdmissionCurrent?: () => void;
   assertCancellationCurrent?: () => void;

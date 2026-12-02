@@ -147,7 +147,7 @@ export function createSubagentRegistryMockState() {
     restoreSubagentRunsFromDisk: vi.fn<typeof restoreSubagentRunsFromDisk>(async () => 0),
     getSubagentRunsSnapshotForRead: vi.fn(snapshotRuns),
     getSubagentRunsSnapshotForChildSession: vi.fn(snapshotRuns),
-    captureSubagentCompletionReply: vi.fn(async () => "final completion reply"),
+    captureSubagentCompletionReply: vi.fn(async () => ({ text: "final completion reply" })),
     cleanupBrowserSessionsForLifecycleEnd: vi.fn(async () => {}),
     runSubagentAnnounceFlow: vi.fn(async (): Promise<"delivered" | "undelivered"> => "delivered"),
     getGlobalHookRunner: vi.fn(() => null),
@@ -164,6 +164,13 @@ export function createSubagentRegistryMockState() {
     lifecycleGeneration: "test-generation",
   };
   return Object.assign(mocks, {
+    resetCompletionDeliveryMocks() {
+      mocks.callGateway.mockReset();
+      mocks.captureSubagentCompletionReply
+        .mockReset()
+        .mockResolvedValue({ text: "final completion reply" });
+      mocks.cleanupBrowserSessionsForLifecycleEnd.mockReset().mockResolvedValue(undefined);
+    },
     mockRestoredRuns: (createEntries: () => SubagentRunRecord[]) =>
       mocks.restoreSubagentRunsFromDisk.mockImplementation(async ({ runs }) => {
         const entries = createEntries();

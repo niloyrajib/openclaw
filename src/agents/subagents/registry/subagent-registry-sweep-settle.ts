@@ -207,7 +207,9 @@ export async function settleRestartInterruptedSubagentRun(params: {
       outcome: saved
         ? { status: "ok" }
         : { status: "error", error: SUBAGENT_RESTART_INTERRUPTED_ERROR },
-      terminalReply: saved ? sanitizeAgentRunTerminalReply(saved.text) : { disposition: "empty" },
+      terminalReply: saved
+        ? sanitizeAgentRunTerminalReply(saved.text, saved.turnTainted)
+        : { disposition: "empty" },
       reason: saved ? SUBAGENT_ENDED_REASON_COMPLETE : SUBAGENT_ENDED_REASON_GATEWAY_RESTART,
       sendFarewell: true,
       accountId: entry.requesterOrigin?.accountId,

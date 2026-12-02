@@ -28,6 +28,7 @@ import {
   createFailureMessage,
   isTurnHandoffAbort,
 } from "./turn-interruption.js";
+import { runTaintBindings } from "./turn-taint.js";
 import type {
   AgentEvent,
   AgentLoopConfig,
@@ -552,6 +553,10 @@ export class Agent {
         this.followUpQueue.consumeCancellation(message),
     };
     providerToolResultObserver.copy(this, config);
+    const contextTaint = runTaintBindings().get(this);
+    if (contextTaint) {
+      runTaintBindings().set(config, contextTaint);
+    }
     const beforeRequest = getInternalBeforeRequest(this);
     if (beforeRequest) {
       setInternalBeforeRequest(config, async (signal) => {

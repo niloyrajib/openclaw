@@ -168,7 +168,12 @@ export async function runPreparedEmbeddedLoop(
   const idleTimeoutBreakerState = { consecutiveIdleTimeoutsBeforeOutput: 0 };
   // Presentation survives retry attempts, but a newer tool result must clear stale text.
   const terminalToolPresentation = createTerminalToolPresentationTracker();
-  const turnTaintState = createAgentTurnTaintState(params.initialTurnTainted === true);
+  const turnTaintState = createAgentTurnTaintState(
+    params.initialTurnTainted === true ||
+      params.userTurnTranscriptRecorder?.message?.["__openclaw"]?.turnTainted === true,
+    params.replyOperation,
+  );
+  const isTurnTainted = turnTaintState.isTainted;
   const observeToolOutcome = (observation: ToolOutcomeObservation): void => {
     terminalToolPresentation.observe(observation);
     turnTaintState.observe(observation);
@@ -212,7 +217,7 @@ export async function runPreparedEmbeddedLoop(
       hookRunner,
       hookContext: hookCtx,
       sessionPromptState,
-      isTurnTainted: turnTaintState.isTainted,
+      isTurnTainted,
     });
     let authRetryPending = false;
     // The handed-off transcript holds the earlier candidate's tool side effects.
@@ -299,6 +304,7 @@ export async function runPreparedEmbeddedLoop(
         },
       };
       const terminalBase = (activeErrorContext: { provider: string; model: string }) => ({
+        isTurnTainted,
         rateLimitRetriesExhausted: failoverRetryController.rateLimitRetriesExhausted,
         mergeToolMedia: refresh.mergeToolMedia,
         runParams: params,
@@ -328,8 +334,9 @@ export async function runPreparedEmbeddedLoop(
               startupStagesEmitted,
               bootstrapPromptWarningSignaturesSeen,
               resolveRuntimeFallbackReason,
+              runTaint: turnTaintState,
               observeToolOutcome,
-              isTurnTainted: turnTaintState.isTainted,
+              isTurnTainted,
               allocateToolOutcomeOrdinal: terminalToolPresentation.allocateOrdinal,
             },
             async (attempt, captureContext) => {
@@ -423,7 +430,7 @@ export async function runPreparedEmbeddedLoop(
         const continuation = refresh.continueAfterAttempt(
           normalization,
           assertAdmittedActive,
-          turnTaintState.isTainted,
+          isTurnTainted,
         );
         if (continuation) {
           return providerReview.finish(continuation);

@@ -43,6 +43,8 @@ export type RuntimeContextFragment = {
   text: string;
 };
 
+export type HostRuntimeContextFragment = RuntimeContextFragment & { turnTainted?: true };
+
 /** Move only the exact section annotated by its producer; later policy additions survive. */
 export function splitExtraSystemPrompt(params: {
   extraSystemPrompt?: string;

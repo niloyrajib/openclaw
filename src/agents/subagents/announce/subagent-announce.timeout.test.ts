@@ -160,6 +160,46 @@ describe("subagent announce timeout config", () => {
     expect(callGateway).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["timeout progress", { disposition: "empty" }, true],
+    ["legacy capture", undefined, true],
+    ["local-only progress", { disposition: "empty" }, false],
+  ] as const)("delivers the source of %s with its text", async (_name, terminalReply, tainted) => {
+    chatHistoryMessages = [
+      { role: "user", content: "do a complex task" },
+      {
+        ...textAssistant("Partial weather summary."),
+        ...(tainted ? { __openclaw: { turnTainted: true } } : {}),
+      },
+    ];
+    await timeout("progress-source", { terminalReply });
+
+    expect(deliver).toHaveBeenCalledOnce();
+    const delivery = deliver.mock.calls[0]![0];
+    expect(delivery.triggerMessage).toContain("Partial weather summary.");
+    expect(delivery.turnTainted).toBe(tainted || undefined);
+  });
+
+  it("preserves the source of a frozen legacy fallback", async () => {
+    await timeout("frozen-source", {
+      fallbackReply: "Saved weather summary.",
+      fallbackResultTurnTainted: true,
+      suppressChildSessionEffects: true,
+    });
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(completionEvent()?.result).toBe("Saved weather summary.");
+    expect(deliver.mock.calls[0]![0].turnTainted).toBe(true);
+  });
+
+  it("delivers a visible terminal reply with its recorded source", async () => {
+    await announce("terminal-source", {
+      roundOneReply: "Weather summary",
+      terminalReply: { disposition: "visible", text: "Weather summary", turnTainted: true },
+    });
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0]![0].turnTainted).toBe(true);
+  });
+
   it("keeps authoritative empty success intentional without transcript inference", async () => {
     chatHistoryMessages = [textAssistant("stale transcript output")];
 

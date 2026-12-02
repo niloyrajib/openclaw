@@ -17,6 +17,7 @@ import {
   isDeliverableMessageChannel,
   normalizeMessageChannel,
 } from "../../../utils/message-channel.js";
+import type { ObservedAgentRunTerminalReply } from "../../agent-run-terminal-reply.types.js";
 import {
   buildAnnounceIdFromChildRun,
   buildAnnounceIdempotencyKey,
@@ -29,6 +30,7 @@ import {
   buildSubagentPrivateCompletionInstruction,
   SUBAGENT_COMPLETION_OUTCOME_INSTRUCTION,
 } from "../completion/subagent-completion-instructions.js";
+import type { SubagentOutput } from "../completion/subagent-completion-result.js";
 import { subagentWorkerOutcomeStatus } from "../registry/subagent-lifecycle-events.js";
 import { subagentRuns } from "../registry/subagent-registry-memory.js";
 import {
@@ -107,7 +109,11 @@ function buildAnnounceReplyInstruction(params: {
   return `A completed subagent task is ready for parent review. ${SUBAGENT_COMPLETION_OUTCOME_INSTRUCTION}${modelRouteInstruction} Otherwise send a truthful user-facing update unless this exact result is already visible to the user in this same turn. Keep this internal context private (don't mention system/log/stats/session details or announce type), and do not copy the internal event text verbatim.`;
 }
 
-type SubagentAnnounceFlowParams = Omit<PendingFinalDeliveryPayload, "requesterDisplayKey"> & {
+type SubagentAnnounceFlowParams = Omit<
+  PendingFinalDeliveryPayload,
+  "requesterDisplayKey" | "terminalReply"
+> & {
+  terminalReply?: ObservedAgentRunTerminalReply;
   childAgentId?: string;
   childSessionIdentity?: { sessionId: string; lifecycleRevision?: string };
   runTimeoutSeconds?: number;
@@ -115,8 +121,10 @@ type SubagentAnnounceFlowParams = Omit<PendingFinalDeliveryPayload, "requesterDi
   timeoutMs: number;
   cleanup: "delete" | "keep";
   roundOneReply?: string;
+  resultTurnTainted?: true;
   /** Cached pre-wake result for legacy runs without terminal facts. */
   fallbackReply?: string;
+  fallbackResultTurnTainted?: true;
   /** Deliver only frozen terminal facts; never inspect or mutate the child session. */
   suppressChildSessionEffects?: boolean;
   /** Refresh database currency before child-session reads or effects. */
@@ -186,12 +194,6 @@ async function runSubagentAnnounceFlowBound(
         : undefined;
     const settleTimeoutMs = Math.min(Math.max(params.timeoutMs, 1), 120_000);
     const legacySilent = !params.terminalReply && isSilentReplyText(params.roundOneReply);
-    let reply =
-      params.terminalReply?.disposition === "visible"
-        ? params.terminalReply.text
-        : params.terminalReply || legacySilent
-          ? undefined
-          : params.roundOneReply;
     const outcome: SubagentRunOutcome = params.outcome ?? { status: "unknown" };
     if (
       childSessionId &&
@@ -213,9 +215,6 @@ async function runSubagentAnnounceFlowBound(
     const killed = workerStatus === "killed";
     const allowFailedOutputCapture =
       !killed && (!failedTerminalOutcome || (!params.roundOneReply && !params.fallbackReply));
-    if (failedTerminalOutcome && !params.terminalReply) {
-      reply = undefined;
-    }
 
     let requesterDepth = await getSubagentDepthFromSessionStoreInWorker(targetRequesterSessionKey, {
       cfg: getRuntimeConfig(),
@@ -224,7 +223,7 @@ async function runSubagentAnnounceFlowBound(
     const requesterIsInternalSession = () =>
       requesterDepth >= 1 || isCronSessionKey(targetRequesterSessionKey);
 
-    let childCompletionFindings: string | undefined;
+    let childCompletionFindings: PreparedAnnounceResult | undefined;
     let childCompletionRows: Parameters<typeof readChildCompletionFindings>[0] | undefined;
     let subagentRegistryRuntime:
       | Awaited<ReturnType<typeof loadSubagentRegistryRuntime>>
@@ -294,7 +293,7 @@ async function runSubagentAnnounceFlowBound(
       childSessionEffectsAllowed()
     ) {
       const prepared = await readChildCompletionFindings(childCompletionRows);
-      childCompletionFindings = prepared.text;
+      childCompletionFindings = prepared;
       isChildResultsCurrent = prepared.isCurrent;
     }
 
@@ -305,7 +304,7 @@ async function runSubagentAnnounceFlowBound(
 
     if (
       params.wakeOnDescendantSettle === true &&
-      childCompletionFindings?.trim() &&
+      childCompletionFindings?.text?.trim() &&
       subagentRegistryRuntime
     ) {
       const woke = await runDescendantWake({
@@ -313,7 +312,8 @@ async function runSubagentAnnounceFlowBound(
         childSessionKey: params.childSessionKey,
         runTimeoutSeconds: params.runTimeoutSeconds,
         taskLabel: params.label || params.task || "task",
-        findings: childCompletionFindings,
+        findings: childCompletionFindings.text,
+        turnTainted: childCompletionFindings.turnTainted,
         announceId,
         prepareCurrent: prepareChildSessionEffects,
         isChildSessionEffectsAllowed: () =>
@@ -329,7 +329,6 @@ async function runSubagentAnnounceFlowBound(
     }
 
     const preparedReply = await prepareChildAnnounceReply(params, {
-      reply,
       outcome,
       legacySilent,
       allowFailedOutputCapture,
@@ -340,7 +339,6 @@ async function runSubagentAnnounceFlowBound(
     if (preparedReply.silent) {
       return "delivered";
     }
-    reply = preparedReply.reply;
     ownResult = preparedReply.ownResult;
     const { childSessionCurrent } = preparedReply;
 
@@ -358,7 +356,7 @@ async function runSubagentAnnounceFlowBound(
     const announceSessionId =
       childSessionCurrent && childSessionEffectsAllowed() ? childSessionId || "unknown" : "unknown";
     // Descendant findings are wake input; only this child's own answer travels onward.
-    const childResultText = reply;
+    const childResultText = preparedReply.reply?.text;
     const findings = childResultText || "(no output)";
 
     let requesterIsSubagent = requesterIsInternalSession();
@@ -499,6 +497,13 @@ async function runSubagentAnnounceFlowBound(
           requesterSessionKey: targetRequesterSessionKey,
           requesterAgentId: targetRequesterAgentId,
           triggerMessage,
+          turnTainted: childResultText
+            ? preparedReply.reply?.turnTainted ||
+              ownResult?.turnTainted ||
+              (params.terminalReply?.disposition === "visible"
+                ? params.terminalReply.turnTainted
+                : undefined)
+            : undefined,
           internalEvents,
           subagentCompletions: [
             subagentCompletionForOutcome(
@@ -573,7 +578,6 @@ async function runSubagentAnnounceFlowBound(
 async function prepareChildAnnounceReply(
   params: SubagentAnnounceFlowParams,
   context: {
-    reply: string | undefined;
     outcome: SubagentRunOutcome;
     legacySilent: boolean;
     allowFailedOutputCapture: boolean;
@@ -582,7 +586,6 @@ async function prepareChildAnnounceReply(
     childSessionEffectsAllowed: () => boolean;
   },
 ) {
-  let { reply } = context;
   const {
     outcome,
     legacySilent,
@@ -594,15 +597,29 @@ async function prepareChildAnnounceReply(
   const failedTerminalOutcome = outcome.status === "error";
   const expectsCompletionMessage = params.expectsCompletionMessage === true;
   let ownResult: PreparedAnnounceResult | undefined;
+  const primary = params.roundOneReply
+    ? { text: params.roundOneReply, turnTainted: params.resultTurnTainted }
+    : undefined;
+  const terminalReply = params.terminalReply;
+  let reply: SubagentOutput | undefined =
+    terminalReply?.disposition === "visible"
+      ? { text: terminalReply.text, turnTainted: terminalReply.turnTainted }
+      : terminalReply || legacySilent || failedTerminalOutcome
+        ? undefined
+        : primary;
   const fallbackReply =
     params.terminalReply || failedTerminalOutcome ? undefined : params.fallbackReply?.trim();
   const visibleFallback =
-    fallbackReply && !isSilentReplyText(fallbackReply) ? fallbackReply : undefined;
+    fallbackReply && !isSilentReplyText(fallbackReply)
+      ? { text: fallbackReply, turnTainted: params.fallbackResultTurnTainted }
+      : undefined;
 
   const childRun = subagentRuns.get(params.childRunId);
   if (childRun?.childSessionKey === params.childSessionKey && completionDeliveryAllowed()) {
     ownResult = await readSubagentRunAnnounceResult(childRun);
-    reply = ownResult.text;
+    reply = ownResult.text
+      ? { text: ownResult.text, turnTainted: ownResult.turnTainted }
+      : undefined;
   }
 
   if (params.terminalReply?.disposition === "silent") {
@@ -646,7 +663,7 @@ async function prepareChildAnnounceReply(
     }
     if (
       !legacySilent &&
-      !reply?.trim() &&
+      !reply?.text.trim() &&
       allowFailedOutputCapture &&
       (await prepareChildSessionEffects()) &&
       childSessionEffectsAllowed()
@@ -658,10 +675,10 @@ async function prepareChildAnnounceReply(
         outcome,
       });
     }
-    if (!reply?.trim() && visibleFallback) {
+    if (!reply?.text.trim() && visibleFallback) {
       reply = visibleFallback;
     }
-    if (legacySilent && !reply?.trim() && !expectsCompletionMessage) {
+    if (legacySilent && !reply?.text.trim() && !expectsCompletionMessage) {
       return { silent: true as const };
     }
   }
@@ -670,12 +687,12 @@ async function prepareChildAnnounceReply(
   if (!ownResult && (!childSessionCurrent || !childSessionEffectsAllowed())) {
     reply =
       params.terminalReply?.disposition === "visible"
-        ? (params.roundOneReply ?? params.terminalReply.text)
+        ? (primary ?? params.terminalReply)
         : params.terminalReply
           ? undefined
           : legacySilent
             ? visibleFallback
-            : (params.roundOneReply ?? visibleFallback);
+            : (primary ?? visibleFallback);
   }
 
   return { silent: false as const, reply, ownResult, childSessionCurrent };

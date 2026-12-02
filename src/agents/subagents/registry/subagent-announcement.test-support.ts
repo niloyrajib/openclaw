@@ -106,7 +106,7 @@ export function announcementFixture(
       lifecycleRevision: delivery ? "original-child" : "ordinary-child-revision",
     };
     await write(childSessionKey, sessionEntry.sessionId, sessionEntry.lifecycleRevision);
-    fixture.capture.mockResolvedValue("Synthetic completed result.");
+    fixture.capture.mockResolvedValue({ text: "Synthetic completed result." });
     let gatewayContextResolver: Registration["gatewayContextResolver"];
     if (delivery) {
       await write("agent:main:main", "synthetic-requester-session", "original-requester");

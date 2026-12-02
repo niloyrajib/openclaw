@@ -2,10 +2,13 @@ import type { AgentEventSink } from "./agent-stream-response.js";
 import {
   attachInternalSteeringQueueObserver,
   commitInternalToolTurnInput,
+  getInternalBeforeRequest,
   getInternalSteeringQueueObserver,
   getInternalSyncSteeringGetter,
 } from "./internal-hooks.js";
 import { isOpenClawSystemUpdateMessage, orderSystemUpdateMessages } from "./operator-messages.js";
+import { resetToolRepeatState, type ToolRepeatState } from "./tool-repeat-guard.js";
+import { createLoopTurnTaint, runTaintBindings } from "./turn-taint.js";
 import type { AgentContext, AgentLoopConfig, AgentMessage } from "./types.js";
 
 export async function commitInputMessages(
@@ -14,7 +17,7 @@ export async function commitInputMessages(
   config: AgentLoopConfig,
   emit: AgentEventSink,
   newMessages: AgentMessage[],
-  onUserMessage: () => void,
+  onUserMessage: (message: AgentMessage) => void,
 ): Promise<boolean> {
   let injectedMessage = false;
   for (const message of orderSystemUpdateMessages(messages)) {
@@ -26,7 +29,7 @@ export async function commitInputMessages(
       continue;
     }
     if (message.role === "user") {
-      onUserMessage();
+      onUserMessage(message);
     }
     context.messages.push(message);
     newMessages.push(message);
@@ -38,6 +41,45 @@ export async function commitInputMessages(
     injectedMessage = true;
   }
   return injectedMessage;
+}
+
+/** Keep the turn taint in sync with inputs actually committed by this loop. */
+export function createLoopInputState(
+  state: { context: AgentContext },
+  newMessages: AgentMessage[],
+  emit: AgentEventSink,
+  config: AgentLoopConfig,
+) {
+  const beforeRequest = getInternalBeforeRequest(config);
+  const hostTaint = runTaintBindings().get(config);
+  let turnTaint = createLoopTurnTaint(state.context.messages, hostTaint);
+
+  function commit(
+    messagesToInject: AgentMessage[],
+    currentConfig: AgentLoopConfig,
+    toolRepeatState: ToolRepeatState,
+  ) {
+    return commitInputMessages(
+      messagesToInject,
+      state.context,
+      currentConfig,
+      emit,
+      newMessages,
+      (message) => {
+        // A standalone user input starts clean. Steering into a host run shares its existing flag.
+        turnTaint = createLoopTurnTaint([message], hostTaint);
+        resetToolRepeatState(toolRepeatState);
+      },
+    );
+  }
+
+  return {
+    beforeRequest,
+    commit,
+    get turnTaint() {
+      return turnTaint;
+    },
+  };
 }
 
 export function getSteeringAtCheckpoint(

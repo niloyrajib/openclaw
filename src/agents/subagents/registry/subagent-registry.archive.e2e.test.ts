@@ -194,7 +194,7 @@ describe("subagent registry archive behavior", () => {
     setRuntimeConfigSnapshot(currentConfig);
     vi.mocked(getAgentRunContext).mockReturnValue({} as never);
     vi.mocked(hasLiveAgentRunContext).mockReturnValue(true);
-    vi.mocked(captureSubagentCompletionReply).mockResolvedValue("completed result");
+    vi.mocked(captureSubagentCompletionReply).mockResolvedValue({ text: "completed result" });
     vi.mocked(runSubagentAnnounceFlow).mockResolvedValue("undelivered");
 
     await mod.registerSubagentRun({

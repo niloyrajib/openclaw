@@ -35,6 +35,7 @@ import { dispatchGatewayMethodInProcess } from "./subagent-announce.runtime.js";
 export async function runAnnounceAgentCall(params: {
   agentParams: Record<string, unknown>;
   controllerInput?: SessionControllerInput;
+  turnTainted?: true;
   subagentCompletions?: readonly SubagentCompletion[];
   privateCompletion?: true;
   replyExpectation?: ReplyExpectation;
@@ -95,6 +96,7 @@ export async function runAnnounceAgentCall(params: {
         }
         return dispatchGatewayMethodInProcess("agent", params.agentParams, {
           controllerInput: params.controllerInput,
+          turnTainted: params.turnTainted,
           subagentCompletions: params.subagentCompletions,
           cancelOnDeadline: true,
           privateCompletion: params.privateCompletion,

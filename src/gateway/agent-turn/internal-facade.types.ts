@@ -61,6 +61,11 @@ export type InternalAgentTurnDispatchOptions = {
   timeoutMs?: number;
 };
 
+/** The host carries the selected child's source alongside dispatch. */
+export type HostAgentTurnDispatchOptions = InternalAgentTurnDispatchOptions & {
+  turnTainted?: true;
+};
+
 export type InternalAgentTurnFacade = {
   dispatch: <T = unknown>(
     request: AgentRunRequest,

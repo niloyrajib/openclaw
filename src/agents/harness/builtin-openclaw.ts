@@ -1,4 +1,4 @@
-import type { EmbeddedRunAttemptInternalParams } from "../embedded-agent-runner/run/internal-params.js";
+import type { EmbeddedRunAttemptWithRunTaint } from "../embedded-agent-runner/run/internal-params.js";
 import type { EmbeddedRunAttemptParams } from "../embedded-agent-runner/run/types.js";
 import { runHostPreparedIsolatedCompletion } from "../host-prepared-isolated-completion.js";
 import { BUILTIN_AGENT_HARNESS_METADATA } from "./builtin-openclaw-metadata.js";
@@ -15,12 +15,13 @@ const builtInOpenClawHarnesses = new WeakSet<object>();
 
 function buildRestrictedFinalizationAttempt(
   attempt: AgentHarnessSettledTurnFinalizationAttemptParams<AgentHarnessAttemptParamsV2>,
-): EmbeddedRunAttemptInternalParams {
+): EmbeddedRunAttemptWithRunTaint {
   const internalAttempt =
     attempt as AgentHarnessSettledTurnFinalizationAttemptParams<AgentHarnessAttemptParamsV2> &
-      Pick<EmbeddedRunAttemptParams, "admittedRunContext" | "replyOperation">;
+      Pick<EmbeddedRunAttemptWithRunTaint, "admittedRunContext" | "replyOperation" | "runTaint">;
   return {
     admittedRunContext: internalAttempt.admittedRunContext,
+    runTaint: internalAttempt.runTaint,
     // Finalization is another backend attempt of the same admitted turn, so its
     // native registration borrows that turn instead of needing a second admission.
     replyOperation: internalAttempt.replyOperation,

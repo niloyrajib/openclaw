@@ -160,7 +160,7 @@ export function registerCancellationReconciliationTests({
     });
     seedSession(child, completedAt);
     const captureEntered = createDeferred();
-    const finishCapture = createDeferred<string>();
+    const finishCapture = createDeferred<{ text: string }>();
     mocks.captureSubagentCompletionReply.mockImplementationOnce(() => {
       captureEntered.resolve();
       return finishCapture.promise;
@@ -185,10 +185,10 @@ export function registerCancellationReconciliationTests({
           "cancelled run reconciliation",
         ).taskCancellationAccepted = true;
       });
-      finishCapture.resolve("late provider result");
+      finishCapture.resolve({ text: "late provider result" });
       await sweep;
     } finally {
-      finishCapture.resolve("late provider result");
+      finishCapture.resolve({ text: "late provider result" });
       // Sweep completion hands retirement to detached requester-settle work.
       await settleRootWork();
     }

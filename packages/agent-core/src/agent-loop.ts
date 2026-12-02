@@ -4,6 +4,7 @@ import { guardToolRepeatBatch } from "./agent-loop-repeat-batch.js";
 import * as runTools from "./agent-loop-run-tools.js";
 import {
   commitInputMessages,
+  createLoopInputState,
   createStreamedSteeringConfig,
   getSteeringAtCheckpoint,
 } from "./agent-loop-steering.js";
@@ -29,10 +30,8 @@ import {
 } from "./agent-stream-response.js";
 import { TranscriptNotContinuableError } from "./errors.js";
 import {
-  getInternalBeforeRequest,
   getInternalToolTurnInputScope,
   getInternalSteeringQueueObserver,
-  type InternalBeforeRequestHook,
 } from "./internal-hooks.js";
 import { isOpenClawSystemUpdateMessage } from "./operator-messages.js";
 import { resolveAgentReasoningOption } from "./reasoning.js";
@@ -70,7 +69,6 @@ import {
   createFailureMessage,
   isTurnHandoffAbort,
 } from "./turn-interruption.js";
-import { createLoopTurnTaint } from "./turn-taint.js";
 import type {
   AgentContext,
   AgentLoopConfig,
@@ -115,10 +113,10 @@ export async function runAgentLoop(
     { ...config, toolRepeatState: repeatState },
     signal,
     emit,
+    createLoopInputState(state, newMessages, emit, config),
     streamFn,
     runtime,
     promptContext,
-    getInternalBeforeRequest(config),
   );
 }
 
@@ -151,17 +149,17 @@ async function runLoop(
   initialConfig: AgentLoopConfig,
   signal: AbortSignal | undefined,
   emit: AgentEventSink,
+  inputs: ReturnType<typeof createLoopInputState>,
   streamFn?: StreamFn,
   runtime?: AgentCoreStreamRuntimeDeps,
   initialPromptContext: AgentMessage[] = [],
-  beforeRequest?: InternalBeforeRequestHook,
 ): Promise<AgentMessage[]> {
   let config = initialConfig;
   let promptContext = initialPromptContext;
   let firstTurn = true;
   let prepareContinuation: AgentLoopTurnUpdate["prepareContinuation"];
   let turnOpen = true;
-  const turnTaint = createLoopTurnTaint(state.context.messages);
+  const { beforeRequest } = inputs;
   const toolRepeatState = initialConfig.toolRepeatState ?? createToolRepeatState();
   let pendingMessages: AgentMessage[] = [];
   const stopIfAborted = async (): Promise<boolean> => {
@@ -173,7 +171,7 @@ async function runLoop(
     }
     // Persist an aborted assistant outcome so session post-processing does not
     // compact or continue from the preceding toolUse message.
-    const abortedMessage = turnTaint.markAssistant(
+    const abortedMessage = inputs.turnTaint.markAssistant(
       createFailureMessage(
         config.model,
         signal.reason instanceof Error ? signal.reason : new Error("Agent run aborted"),
@@ -199,10 +197,7 @@ async function runLoop(
   const commitPendingMessages = () => {
     const messagesToInject = pendingMessages;
     pendingMessages = [];
-    return commitInputMessages(messagesToInject, state.context, config, emit, newMessages, () => {
-      turnTaint.reset();
-      resetToolRepeatState(toolRepeatState);
-    });
+    return inputs.commit(messagesToInject, config, toolRepeatState);
   };
   while (true) {
     let hasMoreToolCalls = firstTurn || !prepareContinuation;
@@ -283,7 +278,7 @@ async function runLoop(
       const streamedSteering = createStreamedSteeringConfig(config);
       const streamed = await streamAgentResponse(
         state.context,
-        turnTaint.streamConfig(config),
+        inputs.turnTaint.streamConfig(config),
         signal,
         emit,
         newMessages,
@@ -301,9 +296,10 @@ async function runLoop(
             scheduling.hasUnobservedAsyncToolResults,
             runtime?.isLocalError,
           ),
-        turnTaint.markAssistant,
+        inputs.turnTaint.markAssistant,
         streamFn,
         runtime,
+        inputs.turnTaint.state,
       );
       const { message } = streamed;
 
@@ -337,7 +333,7 @@ async function runLoop(
         ? combineExecutedToolBatches(config, message, batches)
         : undefined;
       const toolResults = executedToolBatch?.messages ?? [];
-      turnTaint.observeTools(toolResults);
+      inputs.turnTaint.observeTools(toolResults);
       hasMoreToolCalls =
         streamed.continuationRequired ||
         (message.stopReason === "stop" &&

@@ -1,3 +1,4 @@
+import type { RunTaint } from "../../../../packages/agent-core/src/turn-taint.js";
 import type { SessionTranscriptRuntimeTarget } from "../../../config/sessions/session-accessor.js";
 import type { SessionAdmissionTransition } from "../../../config/sessions/session-admission-transition.types.js";
 import type { PreparedSessionSourceAssertion } from "../../../config/sessions/session-source-authority.js";
@@ -152,6 +153,11 @@ export type EmbeddedRunAttemptInternalParams = EmbeddedRunAttemptParams &
     /** Host-private receiver for the native owner's admitted Gateway-local settings cwd. */
     prepareContinuationRetryCount?: (workspace: { cwd: string }) => void;
   };
+
+/** The built-in attempt shares this observer with its model loop and host tools. */
+export type EmbeddedRunAttemptWithRunTaint = EmbeddedRunAttemptInternalParams & {
+  runTaint?: RunTaint;
+};
 
 export type RunEmbeddedAgentParamsWithSessionFile = RunEmbeddedAgentInternalParams & {
   sessionFile: string;

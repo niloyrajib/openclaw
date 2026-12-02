@@ -233,8 +233,8 @@ it.runIf(process.env.OPENCLAW_ENTRY_RELOAD_BENCH === "1")(
             const prompt = await measure("turn-prompt", iteration, () =>
               buildActiveSubagentRuntimeContext({ cfg, controllerSessionKey }),
             );
-            expect(prompt).toContain(`session=${childSessionKey}`);
-            expect(prompt).toContain(`taskName_json="fixture_${iteration}"`);
+            expect(prompt?.text).toContain(`session=${childSessionKey}`);
+            expect(prompt?.text).toContain(`taskName_json="fixture_${iteration}"`);
             expect(counters.fullLoads).toBe(0);
             expect(counters.parsedEntries).toBeLessThanOrEqual(3);
             await measure("registry-snapshot-only", iteration, () =>

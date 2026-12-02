@@ -40,7 +40,7 @@ import { resolveAttemptDispatchApiKey } from "./auth-store.js";
 import { runEmbeddedAttemptWithBackend } from "./backend.js";
 import type { PreparedEmbeddedAttemptDispatchInput } from "./execution-context.js";
 import { resolveEmbeddedAttemptBasePrompt } from "./helpers.js";
-import type { EmbeddedRunAttemptInternalParams } from "./internal-params.js";
+import type { EmbeddedRunAttemptWithRunTaint } from "./internal-params.js";
 import { prepareEmbeddedAttemptPromptExecution } from "./prompt-image-preparation.js";
 import { projectEmbeddedMessageContext } from "./shared-run-context.js";
 import { MAX_BEFORE_AGENT_FINALIZE_REVISIONS } from "./terminal-retry-state.js";
@@ -373,7 +373,7 @@ export async function prepareAndDispatchEmbeddedRunAttempt(
           assertCurrent: preparedSessionTargetScope.assertCurrent,
         }
       : undefined;
-  const attemptParams: EmbeddedRunAttemptInternalParams & {
+  const attemptParams: EmbeddedRunAttemptWithRunTaint & {
     agentId: string;
     sessionKey: string;
     agentHarnessId: string;
@@ -558,6 +558,7 @@ export async function prepareAndDispatchEmbeddedRunAttempt(
     cyberAccessProgram: attemptAccessProgram,
     onToolOutcome: input.observeToolOutcome,
     isTurnTainted: input.isTurnTainted,
+    runTaint: input.runTaint,
     allocateToolOutcomeOrdinal: input.allocateToolOutcomeOrdinal,
     onToolStreamBoundary: maybeAnnounceFastModeAutoOff,
     onRunProgress: notifyRunProgress,

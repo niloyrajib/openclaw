@@ -30,7 +30,11 @@ import { mergeToolExecutionFailure } from "./tool-batch-completion.js";
 import type { FinalizedToolCallOutcome } from "./tool-call-outcome.js";
 import { resolveAgentAssistantTurnId } from "./tool-execution-context.js";
 import type { ToolRepeatVerdict } from "./tool-repeat-guard.js";
-import { withToolResultContentSource } from "./turn-taint.js";
+import {
+  observeModelContextTaint,
+  type RunTaint,
+  withToolResultContentSource,
+} from "./turn-taint.js";
 import type {
   AgentContext,
   AgentEvent,
@@ -185,6 +189,7 @@ export async function streamAgentResponse(
   prepareAssistantMessage: (message: AssistantMessage) => AssistantMessage,
   streamFn?: StreamFn,
   runtime?: AgentCoreStreamRuntimeDeps,
+  contextTaint?: RunTaint,
 ): Promise<{
   message: AssistantMessage;
   executedIds: Set<string>;
@@ -213,6 +218,9 @@ export async function streamAgentResponse(
     );
   };
   const llmMessages = await convertMessages(sourceMessages);
+  if (contextTaint) {
+    observeModelContextTaint(contextTaint, llmMessages);
+  }
   let requestPrefix: string | undefined;
 
   context.preparedSystemPrompt = prepareSystemPrompt(
@@ -255,16 +263,21 @@ export async function streamAgentResponse(
       executionAbort.abort(new Error(message.errorMessage ?? "Model response interrupted"));
     }
   };
-  const steering = createStreamSteering(config, executionSignal, async (pending) => {
-    requestPrefix ??= JSON.stringify(llmMessages);
-    const projected = await convertMessages([...sourceMessages, ...pending], executionSignal);
-    // Live input can only append to the active request. Pruning or rewriting
-    // its prefix needs ordinary queued delivery through a fresh request.
-    if (JSON.stringify(projected.slice(0, llmMessages.length)) !== requestPrefix) {
-      return [];
-    }
-    return projected.slice(llmMessages.length);
-  });
+  const steering = createStreamSteering(
+    config,
+    executionSignal,
+    async (pending) => {
+      requestPrefix ??= JSON.stringify(llmMessages);
+      const projected = await convertMessages([...sourceMessages, ...pending], executionSignal);
+      // Live input can only append to the active request. Pruning or rewriting
+      // its prefix needs ordinary queued delivery through a fresh request.
+      if (JSON.stringify(projected.slice(0, llmMessages.length)) !== requestPrefix) {
+        return [];
+      }
+      return projected.slice(llmMessages.length);
+    },
+    contextTaint,
+  );
   const executedIds = new Set<string>();
   const batches: ExecutedToolCallBatch[] = [];
   let executions = Promise.resolve();

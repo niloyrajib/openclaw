@@ -226,6 +226,7 @@ export function markSubagentRunPausedAfterYield(params: {
   const completion = ensureCompletionState(entry);
   if (completion.resultText !== undefined) {
     completion.resultText = undefined;
+    completion.resultTurnTainted = undefined;
     completion.capturedAt = undefined;
     completion.terminalReply = undefined;
     mutated = true;

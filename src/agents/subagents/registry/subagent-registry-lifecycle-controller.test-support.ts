@@ -295,7 +295,7 @@ export function createLifecycleControllerFixture(
     resumeSubagentRun: vi.fn(),
     confirmProvisionalKill: vi.fn(),
     callGateway: dependencies.callGateway,
-    captureSubagentCompletionReply: vi.fn(async () => "final completion reply"),
+    captureSubagentCompletionReply: vi.fn(async () => ({ text: "final completion reply" })),
     cleanupBrowserSessionsForLifecycleEnd: dependencies.cleanupBrowserSessionsForLifecycleEnd,
     runSubagentAnnounceFlow: vi.fn(async () => "delivered" as const),
     maybeWakeRequesterAfterAllChildrenSettled: vi.fn<
@@ -357,4 +357,15 @@ export function createLifecycleControllerFixture(
   );
   onTestFinished(() => controller.clearRuntimeState());
   return controller;
+}
+
+export function createCaptureFixture(
+  createLifecycleController: LifecycleTestDrivers["createLifecycleController"],
+  entry = createRunEntry(),
+) {
+  const captured = createDeferredCore<{ text: string; turnTainted?: true }>();
+  const captureSubagentCompletionReply = vi.fn(() => captured.promise);
+  const runs = new Map([[entry.runId, entry]]);
+  const controller = createLifecycleController({ entry, runs, captureSubagentCompletionReply });
+  return { entry, runs, captured, captureSubagentCompletionReply, controller };
 }

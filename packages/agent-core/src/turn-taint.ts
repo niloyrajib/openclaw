@@ -1,7 +1,56 @@
 import { providerToolResultObserver } from "@openclaw/ai/internal/shared";
 import type { AssistantMessage, ToolResultMessage } from "@openclaw/llm-core";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { isTaintedModelContext } from "./operator-messages.js";
 import type { AgentLoopConfig, AgentMessage, ToolResultContentSource } from "./types.js";
+
+export type RunTaint = {
+  markTainted: () => void;
+  isTainted: () => boolean;
+};
+
+// A host can load the controller and the Agent from different source/bundle graphs.
+// Bind their exact operation, Agent and loop config to the same run-owned flag.
+export function runTaintBindings(): WeakMap<object, RunTaint> {
+  const bindings = Symbol.for("openclaw.agentCore.runTaintByOwner");
+  const host: typeof globalThis & { [bindings]?: WeakMap<object, RunTaint> } = globalThis;
+  return (host[bindings] ??= new WeakMap<object, RunTaint>());
+}
+
+export function getRunTaint(owner?: object): RunTaint {
+  const existing = owner && runTaintBindings().get(owner);
+  if (existing) {
+    return existing;
+  }
+  let tainted = false;
+  const state = {
+    markTainted() {
+      tainted = true;
+    },
+    isTainted: () => tainted,
+  };
+  if (owner) {
+    runTaintBindings().set(owner, state);
+  }
+  return state;
+}
+
+/** A result after the last model answer still needs to be received, even if a user resumed the chat. */
+export function observeModelContextTaint(state: RunTaint, messages: readonly AgentMessage[]): void {
+  if (state.isTainted()) {
+    return;
+  }
+  const boundary = messages.findLast(
+    (message) =>
+      message.role === "assistant" ||
+      (message.role === "user" &&
+        (message.synthetic || message.runtimeContextCarrier || message.operatorMessage) &&
+        messageCarriesTurnTaint(message)),
+  );
+  if (boundary?.role === "user") {
+    state.markTainted();
+  }
+}
 
 type TurnTaintMetadata = {
   resultContentSource?: ToolResultContentSource;
@@ -22,6 +71,10 @@ function readTurnTaintMetadata(message: AgentMessage): TurnTaintMetadata | undef
   };
 }
 
+export function messageCarriesTurnTaint(message: AgentMessage): boolean {
+  return readTurnTaintMetadata(message)?.turnTainted === true;
+}
+
 export function toolResultTaintsTurn(message: ToolResultMessage): boolean {
   return readTurnTaintMetadata(message)?.resultContentSource === "network";
 }
@@ -32,9 +85,13 @@ export function isActiveTurnTainted(messages: readonly AgentMessage[]): boolean 
       return true;
     }
     const metadata = readTurnTaintMetadata(message);
-    return metadata?.turnTainted === true || metadata?.resultContentSource === "network";
+    return (
+      metadata?.turnTainted === true ||
+      metadata?.resultContentSource === "network" ||
+      (message.role === "custom" && isTaintedModelContext(message))
+    );
   });
-  return boundary !== undefined && boundary.role !== "user";
+  return boundary !== undefined && (boundary.role !== "user" || messageCarriesTurnTaint(boundary));
 }
 
 export function withAssistantTurnTaint(
@@ -51,20 +108,24 @@ export function withAssistantTurnTaint(
   return taintedMessage;
 }
 
-export function createLoopTurnTaint(messages: readonly AgentMessage[]) {
-  let tainted = isActiveTurnTainted(messages);
+export function createLoopTurnTaint(messages: readonly AgentMessage[], hostTaint?: RunTaint) {
+  const state = hostTaint ?? getRunTaint();
+  if (isActiveTurnTainted(messages)) {
+    state.markTainted();
+  }
   return {
-    reset() {
-      tainted = false;
-    },
+    state,
     observeTools(results: readonly ToolResultMessage[]) {
-      tainted ||= results.some(toolResultTaintsTurn);
+      if (results.some(toolResultTaintsTurn)) {
+        state.markTainted();
+      }
     },
-    markAssistant: (message: AssistantMessage) => withAssistantTurnTaint(message, tainted),
+    markAssistant: (message: AssistantMessage) =>
+      withAssistantTurnTaint(message, state.isTainted()),
     streamConfig(config: AgentLoopConfig): AgentLoopConfig {
       const observe = providerToolResultObserver.get(config);
       return providerToolResultObserver.set({ ...config }, (result) => {
-        tainted = true;
+        state.markTainted();
         observe?.(result);
       });
     },

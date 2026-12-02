@@ -174,6 +174,11 @@ export function restorePreparedUserTurnOperationalMetaForRuntime<
     nextMessage.display = false;
   }
   const runtimeMeta = { ...nextMessage["__openclaw"] };
+  if (preparedMeta?.turnTainted === true) {
+    runtimeMeta.turnTainted = true;
+  } else {
+    delete runtimeMeta.turnTainted;
+  }
   delete runtimeMeta.chatRequestIdentity;
   if (typeof preparedMeta?.chatRequestIdentity === "string") {
     runtimeMeta.chatRequestIdentity = preparedMeta.chatRequestIdentity;
@@ -260,6 +265,7 @@ export function preparePersistedUserTurnMessageForTranscriptWrite(
     typeof originalIdempotencyKey === "string" ? originalIdempotencyKey : undefined;
   const provenance = normalizeInputProvenance(Reflect.get(message, "provenance"));
   const originalMeta = message["__openclaw"];
+  const turnTainted = originalMeta?.turnTainted === true;
   const chatRequestIdentity = originalMeta?.chatRequestIdentity;
   const requesterOrigin = originalMeta?.requesterOrigin
     ? captureRequesterOrigin({ requesterOrigin: originalMeta.requesterOrigin })
@@ -323,6 +329,11 @@ export function preparePersistedUserTurnMessageForTranscriptWrite(
     ...(mediaImageLayout === undefined ? {} : { mediaImageLayout }),
     ...(intent === undefined ? {} : { intent }),
   };
+  if (turnTainted) {
+    protectedMeta.turnTainted = true;
+  } else {
+    delete protectedMeta.turnTainted;
+  }
   if (intent === undefined) {
     delete protectedMeta.intent;
   }

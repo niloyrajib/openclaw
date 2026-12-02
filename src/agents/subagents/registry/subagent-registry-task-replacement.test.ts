@@ -149,7 +149,7 @@ it("ignores an unregistered emitter instead of rewriting terminal tasks sharing 
   const nextCompletion = structuredClone(before.get(nextRunId)?.completion);
   expect(previousCompletion?.resultText).toBe("The predecessor answer.");
   expect(nextCompletion?.resultText).toBe("The successor answer.");
-  fixture.capture.mockResolvedValue("An unrelated run's answer.");
+  fixture.capture.mockResolvedValue({ text: "An unrelated run's answer." });
   registerAgentRunContext(emitter, {
     agentId: "main",
     sessionKey: childSessionKey,
