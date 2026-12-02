@@ -4,8 +4,14 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { resolveOperatorMcpOAuthConnection } from "../plugins/mcp-auth-status.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
 import { operatorMcpOAuthIdentity } from "./mcp-oauth-identity.js";
+import { configuredMcpOAuthClient, McpOAuthClientConfigError } from "./mcp-oauth-provider.js";
+import { isMcpOAuthStoreBoundToClient } from "./mcp-oauth-status.js";
 import { readMcpOAuthPendingAuthorization, readMcpOAuthStore } from "./mcp-oauth-store.js";
-import { completeOAuthCallback, startMcpOAuthAuthorization } from "./mcp-oauth.js";
+import {
+  assertMcpOAuthClientRedirect,
+  completeOAuthCallback,
+  startMcpOAuthAuthorization,
+} from "./mcp-oauth.js";
 import type { ResolvedHttpMcpTransportConfig } from "./mcp-transport-config.js";
 
 export const MCP_OAUTH_LINK_CALLBACK_PATH = "/oauth/mcp/callback";
@@ -67,12 +73,17 @@ export async function startOperatorMcpOAuthLink(
     const stored = await readMcpOAuthStore(identity.storeKey);
     const state = URL.parse(stored.lastAuthorizationUrl ?? "")?.searchParams.get("state");
     params.assertCurrent?.();
+    const clientBinding = configuredMcpOAuthClient(config.oauth);
     const pending =
       state &&
       stored.redirectUrl === redirectUrl &&
+      isMcpOAuthStoreBoundToClient(stored, clientBinding) &&
       stored.codeVerifier &&
       (await readMcpOAuthPendingAuthorization(state)) === identity.storeKey;
     params.assertCurrent?.();
+    if (pending) {
+      assertMcpOAuthClientRedirect(identity.serverName, config.oauth, redirectUrl);
+    }
     const result =
       pending && stored.lastAuthorizationUrl
         ? { status: "redirect" as const, authorizationUrl: stored.lastAuthorizationUrl }
@@ -87,9 +98,13 @@ export async function startOperatorMcpOAuthLink(
           redirectUrl,
           usesPublicOrigin: Boolean(resolveGatewayPublicOrigin(params.cfg)),
         };
-  } catch {
-    throw new Error("MCP sign-in could not be started. Try connecting again.");
+  } catch (error) {
+    // Only operator-fixable client errors may cross this boundary. Discard provider text and its cause.
+    if (error instanceof McpOAuthClientConfigError) {
+      throw error;
+    }
   }
+  throw new Error("MCP sign-in could not be started. Try connecting again.");
 }
 
 /** Complete only a link-flow callback for this shared identity, never a Settings attempt. */

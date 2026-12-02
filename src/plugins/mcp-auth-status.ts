@@ -158,7 +158,7 @@ export async function readPluginMcpAuthStatus(params: {
       // An operator override can reuse a name for a different service. Only the
       // exact plugin endpoint may present that connection's credential state.
       return configured && configured.url === url
-        ? [operatorMcpOAuthIdentity(name, configured.url)]
+        ? [{ ...operatorMcpOAuthIdentity(name, configured.url), oauth: configured.oauth }]
         : [];
     },
   );

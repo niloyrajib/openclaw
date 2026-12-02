@@ -16,7 +16,10 @@ import {
   type McpOAuthIdentity,
 } from "./mcp-oauth-identity.js";
 import {
+  configuredMcpOAuthClient,
   createMcpOAuthClientProvider,
+  isMcpOAuthStoreBoundToConfiguredClient,
+  McpOAuthClientConfigError,
   type McpOAuthConfig,
   type McpOAuthLoginLifecycle,
   withMcpOAuthLeaseSignal,
@@ -42,6 +45,7 @@ import {
   writeMcpOAuthPendingAuthorization,
   type McpOAuthStore,
 } from "./mcp-oauth-store.js";
+import { MCP_OAUTH_DEFAULT_REDIRECT_URL } from "./mcp-oauth-store.mutations.js";
 import type { ResolvedHttpMcpTransportConfig } from "./mcp-transport-config.js";
 
 export type { McpOAuthPrincipalStatus } from "./mcp-oauth-status.js";
@@ -113,6 +117,7 @@ export async function resolveMcpOAuthAccessToken(
     if (
       store.pendingAuthorizationChallenge?.requiresAuthorization !== true &&
       !store.refreshClaim &&
+      isMcpOAuthStoreBoundToConfiguredClient(store, params.config) &&
       isStoredMcpOAuthAccessTokenUsable(store, params)
     ) {
       return store.tokens?.access_token;
@@ -131,7 +136,10 @@ export async function resolveMcpOAuthAccessToken(
       admitted = true;
       const store = await readMcpOAuthStore(storeKey, context);
       await lease.assertOwned();
-      const tokens = store.tokens;
+      // Tokens issued to another client are signed out for the configured one.
+      const tokens = isMcpOAuthStoreBoundToConfiguredClient(store, params.config)
+        ? store.tokens
+        : undefined;
       const rejectedCurrentToken = params.rejectedAccessToken === tokens?.access_token;
       const challengeAppliesToCurrentState = !tokens?.access_token || rejectedCurrentToken;
       if (params.authorizationChallenge === true && challengeAppliesToCurrentState) {
@@ -322,20 +330,29 @@ export async function countMcpOAuthPrincipals(identity: McpOAuthIdentity): Promi
   );
 }
 
-/** Read one ordered requester set within a single current storage lifetime. */
+type McpOAuthStatusIdentity = McpOAuthIdentity & { oauth?: McpOAuthConfig };
+
+/** Read one ordered principal set within a single current storage lifetime. */
 export async function readMcpOAuthCredentialsStatuses(
-  identities: readonly McpOAuthIdentity[],
+  identities: readonly McpOAuthStatusIdentity[],
 ): Promise<McpOAuthPrincipalStatus[]> {
-  return readMcpOAuthStoreStatuses(identities.map((identity) => identity.storeKey));
+  return readMcpOAuthStoreStatuses(
+    identities.map(({ storeKey, oauth }) => ({
+      storeKey,
+      client: configuredMcpOAuthClient(oauth),
+    })),
+  );
 }
 
 /** Reads stored OAuth credential presence without exposing values or creating state. */
 export async function readMcpOAuthCredentialsStatus(
-  identity: McpOAuthIdentity,
+  { storeKey, oauth }: McpOAuthStatusIdentity,
   preparedStore?: McpOAuthStore,
 ): Promise<McpOAuthPrincipalStatus> {
-  const store = preparedStore ?? (await readMcpOAuthStoreReadOnly(identity.storeKey));
-  return projectMcpOAuthCredentialsStatus(store);
+  const store = preparedStore ?? (await readMcpOAuthStoreReadOnly(storeKey));
+  return projectMcpOAuthCredentialsStatus(store, {
+    client: configuredMcpOAuthClient(oauth),
+  });
 }
 
 async function runMcpOAuthAuthorizationAttempt(
@@ -392,12 +409,40 @@ async function runMcpOAuthAuthorizationAttempt(
   return result === "AUTHORIZED" ? "authorized" : "redirect";
 }
 
+/** A pending authorization uses the same registered callback as a fresh sign-in. */
+export function assertMcpOAuthClientRedirect(
+  serverName: string,
+  oauth: McpOAuthConfig | undefined,
+  signInRedirectUrl: string | undefined,
+): void {
+  const clientRedirectUrl = normalizeOptionalString(oauth?.redirectUrl);
+  // A pre-registered client accepts only its registered callback; fail before the provider does.
+  if (
+    normalizeOptionalString(oauth?.clientId) &&
+    clientRedirectUrl &&
+    signInRedirectUrl &&
+    clientRedirectUrl !== signInRedirectUrl
+  ) {
+    throw new McpOAuthClientConfigError(
+      `MCP server "${serverName}" uses oauth.redirectUrl ${clientRedirectUrl}, but this sign-in returns to ${signInRedirectUrl}. ` +
+        `Register ${signInRedirectUrl} with the OAuth client, then remove oauth.redirectUrl or set it to that URL; ` +
+        "or sign in from the terminal with the Gateway stopped.",
+    );
+  }
+}
+
 export async function startMcpOAuthAuthorization(
   identity: McpOAuthIdentity,
   config: ResolvedHttpMcpTransportConfig,
   opts: { redirectUrl?: string; login?: McpOAuthLoginLifecycle },
 ): Promise<McpOAuthAuthorizationStartResult> {
   const storeKey = identity.storeKey;
+  const preRegistered = normalizeOptionalString(config.oauth?.clientId) !== undefined;
+  assertMcpOAuthClientRedirect(
+    identity.serverName,
+    config.oauth,
+    normalizeOptionalString(opts.redirectUrl),
+  );
   return await withMcpOAuthLease(
     storeKey,
     async (lease, context) => {
@@ -406,7 +451,9 @@ export async function startMcpOAuthAuthorization(
       opts.login?.assertCurrent();
       await lease.assertOwned();
       opts.login?.assertCurrent();
-      const tokenUsable = isStoredMcpOAuthAccessTokenUsable(store, { acceptUnknownExpiry: true });
+      const tokenUsable =
+        isMcpOAuthStoreBoundToConfiguredClient(store, config.oauth) &&
+        isStoredMcpOAuthAccessTokenUsable(store, { acceptUnknownExpiry: true });
       // A fenced refresh claim blocks every token use, so only a new sign-in can clear it.
       if (
         opts.login &&
@@ -420,7 +467,11 @@ export async function startMcpOAuthAuthorization(
       const configuredRedirectUrl =
         normalizeOptionalString(opts.redirectUrl) ??
         normalizeOptionalString(config.oauth?.redirectUrl);
-      const redirectUrl = configuredRedirectUrl ?? store.redirectUrl;
+      // A pre-registered client uses exactly the configured or default callback, never a
+      // callback left by an earlier attempt.
+      const redirectUrl =
+        configuredRedirectUrl ??
+        (preRegistered ? MCP_OAUTH_DEFAULT_REDIRECT_URL : store.redirectUrl);
       const oauthConfig: McpOAuthConfig = {
         ...config.oauth,
         ...(redirectUrl ? { redirectUrl } : {}),
@@ -445,7 +496,12 @@ export async function startMcpOAuthAuthorization(
         result = await runMcpOAuthAuthorizationAttempt(attempt, lease, context);
       } catch (error) {
         opts.login?.assertCurrent();
-        if (!configuredRedirectUrl && isMcpOAuthRedirectRegistrationError(error)) {
+        // Pre-registered redirects match byte for byte, so never guess another loopback host.
+        if (
+          !configuredRedirectUrl &&
+          !preRegistered &&
+          isMcpOAuthRedirectRegistrationError(error)
+        ) {
           result = await runMcpOAuthAuthorizationAttempt(
             {
               ...attempt,
@@ -523,9 +579,14 @@ async function completeMcpOAuthAuthorizationUnderLease(
   login?.assertCurrent();
   await lease.assertOwned();
   login?.assertCurrent();
-  if (!store.codeVerifier || !store.redirectUrl) {
+  if (
+    !store.codeVerifier ||
+    !store.redirectUrl ||
+    !isMcpOAuthStoreBoundToConfiguredClient(store, config.oauth)
+  ) {
     throw new Error("Missing MCP OAuth authorization session. Run the login flow again.");
   }
+  assertMcpOAuthClientRedirect(identity.serverName, config.oauth, store.redirectUrl);
   const pendingChallenge = store.pendingAuthorizationChallenge;
   const result = await runMcpOAuthAuthorizationAttempt(
     {

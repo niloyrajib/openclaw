@@ -258,9 +258,10 @@ async function collectMcpDoctorIssues(params: {
     if (resolved?.kind === "http") {
       if (server.auth === "oauth") {
         if (asRecord(server.oauth)?.identity !== "per-requester") {
-          const authStatus = await readMcpOAuthCredentialsStatus(
-            operatorMcpOAuthIdentity(name, resolved.url),
-          );
+          const authStatus = await readMcpOAuthCredentialsStatus({
+            ...operatorMcpOAuthIdentity(name, resolved.url),
+            oauth: resolved.oauth,
+          });
           if (authStatus.state !== "authorized") {
             const state =
               authStatus.state === "requires-authorization"
@@ -392,7 +393,7 @@ async function buildMcpStatusEntries(
         resolved?.kind === "http" &&
         asRecord(server.oauth)?.identity !== "per-requester"
       ) {
-        const identity = operatorMcpOAuthIdentity(name, resolved.url);
+        const identity = { ...operatorMcpOAuthIdentity(name, resolved.url), oauth: resolved.oauth };
         // Documented `mcp status --json` contract: the six legacy authStatus
         // booleans stay for existing scripts; `state` is the additive shape.
         const store = await readMcpOAuthStoreReadOnly(identity.storeKey);
@@ -701,6 +702,8 @@ export function registerMcpCli(program: Command) {
     .option("--oauth-scope <scope>", "OAuth scope")
     .option("--oauth-redirect-url <url>", "OAuth redirect URL")
     .option("--oauth-client-metadata-url <url>", "OAuth client metadata URL")
+    .option("--oauth-issuer <url>", "Issuer of the pre-registered OAuth client")
+    .option("--oauth-client-id <id>", "Pre-registered OAuth client ID (skips dynamic registration)")
     .option("--include <csv>", "Comma-separated MCP tool names or '*' globs to expose")
     .option("--exclude <csv>", "Comma-separated MCP tool names or '*' globs to hide")
     .option("--timeout <seconds>", "Per-request timeout in seconds")
@@ -852,6 +855,8 @@ export function registerMcpCli(program: Command) {
     .option("--oauth-scope <scope>", "OAuth scope")
     .option("--oauth-redirect-url <url>", "OAuth redirect URL")
     .option("--oauth-client-metadata-url <url>", "OAuth client metadata URL")
+    .option("--oauth-issuer <url>", "Issuer of the pre-registered OAuth client")
+    .option("--oauth-client-id <id>", "Pre-registered OAuth client ID (skips dynamic registration)")
     .option("--ssl-verify <boolean>", "Verify HTTPS certificates: true or false")
     .option("--client-cert <path>", "HTTP mutual TLS client certificate path")
     .option("--client-key <path>", "HTTP mutual TLS client key path")
@@ -913,7 +918,10 @@ export function registerMcpCli(program: Command) {
 
   registerMcpOAuthCommands(mcp, {
     fail,
-    loadServer: async (name) => requireMcpServer(await loadMcpConfig(), name),
+    loadServer: async (name) => {
+      const loaded = await loadMcpConfig();
+      return { config: loaded.config, server: requireMcpServer(loaded, name) };
+    },
   });
 
   mcp

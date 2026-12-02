@@ -19,7 +19,14 @@ export const mcpAuthStatusHandlers: GatewayRequestHandlers = {
       const config = context.getRuntimeConfig();
       const identities = Object.keys(config.mcp?.servers ?? {}).flatMap((serverName) => {
         const connection = resolveOperatorMcpOAuthConnection({ config, serverName });
-        return connection ? [operatorMcpOAuthIdentity(serverName, connection.config.url)] : [];
+        return connection
+          ? [
+              {
+                ...operatorMcpOAuthIdentity(serverName, connection.config.url),
+                oauth: connection.config.oauth,
+              },
+            ]
+          : [];
       });
       if (identities.length === 0) {
         respond(true, { servers: [] });

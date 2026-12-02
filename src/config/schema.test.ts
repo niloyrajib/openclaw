@@ -187,6 +187,37 @@ describe("config schema", () => {
     }
   });
 
+  it("validates MCP OAuth pre-registered clients", () => {
+    const client = { clientId: "docs-client", issuer: "https://auth.example.com" };
+    const secretRef = { source: "env", provider: "default", id: "DOCS_MCP_CLIENT_SECRET" };
+    const server = (oauth: Record<string, unknown>) =>
+      mcpConfig({ url: mcpUrl, auth: "oauth", oauth });
+
+    const parameters = {
+      authorizationParams: { access_type: "offline", prompt: "consent", login_hint: "a@b.c" },
+    };
+    expect(accepts(server(client))).toBe(true);
+    expect(accepts(server({ ...client, clientSecret: secretRef, ...parameters }))).toBe(true);
+    expect(accepts(server(parameters))).toBe(true);
+    expect(accepts(mcpConfig({ url: mcpUrl, oauth: parameters }))).toBe(false);
+    expect(accepts(mcpConfig({ url: mcpUrl, oauth: client }))).toBe(false);
+
+    for (const oauth of [
+      { clientId: client.clientId },
+      { issuer: client.issuer },
+      { clientSecret: secretRef },
+      { ...client, clientSecret: "plaintext-secret" },
+      { ...client, clientSecret: "${DOCS_MCP_CLIENT_SECRET}" },
+      { ...client, clientMetadataUrl: "https://client.example.com/openclaw-mcp.json" },
+      { ...client, authProfileId: "docs:mcp" },
+      { ...client, identity: "per-requester" },
+      { ...client, authorizationParams: { redirect_uri: "https://client.example.com/cb" } },
+      { ...client, authorizationParams: { prompt: "" } },
+    ]) {
+      expect(accepts(server(oauth)), JSON.stringify(oauth)).toBe(false);
+    }
+  });
+
   it("requires a bare HTTPS Gateway public origin except on loopback", () => {
     for (const publicOrigin of [
       "https://gateway.example.com",
