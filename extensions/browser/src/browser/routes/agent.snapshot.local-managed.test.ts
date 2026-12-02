@@ -1,5 +1,6 @@
-import "./agent.snapshot-mocks.test-support.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import "./agent.snapshot-mocks.test-support.js";
+import { isConfirmedBrowserRead } from "../read-evidence.js";
 import type { BrowserRouteContext } from "../server-context.js";
 import { expectResponse, expectResponseContaining, runRoute } from "./agent-route.test-support.js";
 import {
@@ -190,6 +191,37 @@ describe("local-managed browser snapshot routes", () => {
       ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
     });
     expect(cdp.snapshotRoleViaCdp).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "a request that started nothing", query: roleQuery, starts: false, onlyRead: true },
+    { name: "a start or tab open during it", query: roleQuery, starts: true, onlyRead: undefined },
+    {
+      name: "labels, which write an image",
+      query: { ...roleQuery, labels: "1" },
+      starts: false,
+      onlyRead: undefined,
+    },
+  ])("vouches for $name: $onlyRead", async ({ query, starts, onlyRead }) => {
+    const runtime = { running: null, startsAndOpens: 0 };
+    browserRuntime.profiles.set("openclaw", runtime);
+    pwMocks.screenshot = true;
+    createPwModule({
+      screenshotWithLabelsViaPlaywright: vi.fn(async () => ({ buffer: Buffer.from("labels") })),
+    });
+    cdp.snapshotRoleViaCdp.mockImplementation(async () => {
+      runtime.startsAndOpens += starts ? 1 : 0;
+      return {
+        snapshot: '- link "private" [ref=e1]',
+        refs: { e1: { role: "link", name: "private" } },
+      };
+    });
+    const response = await snapshot(query);
+    browserRuntime.profiles.delete("openclaw");
+
+    expect(response.statusCode).toBe(200);
+    expect(isConfirmedBrowserRead(response.body)).toBe(onlyRead === true);
+    expect(response.body).not.toHaveProperty("onlyRead");
   });
 
   it("uses CDP first for unscoped managed role snapshots and publishes its refs", async () => {

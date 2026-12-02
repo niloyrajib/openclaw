@@ -3,7 +3,9 @@ import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runti
 import { getBrowserProfileCapabilities } from "../profile-capabilities.js";
 import type { PwAiModule } from "../pw-ai-module.js";
 import type { NavigationTargetOptions } from "../pw-tools-core.interactions.navigation.js";
+import { recordBrowserRead } from "../read-evidence.js";
 import type { BrowserRouteContext } from "../server-context.js";
+import { watchBrowserStarts } from "./agent.read-report.js";
 import {
   browserNavigationPolicyForProfile,
   readBody,
@@ -34,6 +36,8 @@ export function createPlaywrightRouteRegistrar(
       res: BrowserResponse,
     ) => PreparedOperation,
     existingSessionUnsupported?: string,
+    // The handler only reads the page, so the response can vouch for the whole request.
+    pageReadOnly?: boolean,
   ) => {
     app[method](path, async (req, res) => {
       const input = method === "get" ? req.query : readBody(req);
@@ -58,6 +62,8 @@ export function createPlaywrightRouteRegistrar(
       ) {
         return jsonError(res, 501, existingSessionUnsupported);
       }
+      const startedNothing =
+        pageReadOnly && profileCtx ? watchBrowserStarts(ctx, profileCtx.profile.name) : undefined;
       await withPlaywrightRouteContext({
         req,
         res,
@@ -94,7 +100,17 @@ export function createPlaywrightRouteRegistrar(
             return;
           }
           const url = mode === "inspection" ? await resolveTabUrl(tab.url) : undefined;
-          res.json({ ok: true, targetId: tab.targetId, ...(url ? { url } : {}), ...result });
+          res.json(
+            recordBrowserRead(
+              {
+                ok: true,
+                targetId: tab.targetId,
+                ...(url ? { url } : {}),
+                ...result,
+              },
+              startedNothing?.() === true,
+            ),
+          );
         },
       });
     });

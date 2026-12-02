@@ -1,5 +1,8 @@
 /** Invokes current-context plugin tool factories and reports one assembly's timings. */
 import { isPromiseLike } from "@openclaw/normalization-core/promise-like";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { captureToolReadReceipt, withoutToolReadReceipt } from "../agents/tool-effect-receipt.js";
+import { isToolResultError } from "../agents/tool-result-error.js";
 import type { AnyAgentTool } from "../agents/tools/common.js";
 import { isInvalidConfigError } from "../config/io.invalid-config.js";
 import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
@@ -7,12 +10,14 @@ import { formatErrorMessage } from "../infra/errors.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { runWithTrackedCancellation } from "../shared/async-work-resources.js";
 import { bindPluginInlineViewInvocation } from "./inline-view.js";
+import type { PluginManifestToolMetadata } from "./manifest-types.js";
 import { prepareMemoryAudienceRead } from "./memory-audience.js";
 import { resolveMemoryCapabilityRegistration } from "./memory-state.js";
 import { capturePluginLifecycleAuthority } from "./registry-lifecycle.js";
 import type { PluginRegistry, PluginToolRegistration } from "./registry-types.js";
 import { withPluginRuntimePluginScope } from "./runtime/gateway-request-scope.js";
 import { copyPluginToolMeta } from "./tool-metadata.js";
+import { bindPluginToolReadVerifier } from "./tool-read-verifier.js";
 import type { OpenClawPluginToolContext } from "./types.js";
 
 type PluginToolFactoryTiming = {
@@ -48,6 +53,8 @@ export function bindPluginToolCallbacks(
   tool: AnyAgentTool,
   assertInvocationCurrent?: () => void,
   memoryAudience?: OpenClawPluginToolContext["memoryAudience"],
+  runId?: string,
+  metadata?: PluginManifestToolMetadata,
 ): AnyAgentTool {
   const record = registry.plugins.find((candidate) => candidate.id === entry.pluginId);
   const authority = capturePluginLifecycleAuthority(registry, record, { scopedRuntime: true });
@@ -66,9 +73,20 @@ export function bindPluginToolCallbacks(
     assertInvocationCurrent?.();
     return result;
   };
+  const readActions = metadata?.readOnlyActions;
+  const readCandidate = metadata?.sideEffecting === false || Boolean(readActions?.length);
+  const executor = runId && readCandidate ? tool.execute : undefined;
+  const verifyRead = executor && bindPluginToolReadVerifier(record, executor);
   const prepare = tool.prepareArguments;
   const executeBound = async (...args: Parameters<AnyAgentTool["execute"]>) => {
     const [toolCallId, params, signal, onUpdate] = args;
+    const action = verifyRead && readActions && asOptionalRecord(params)?.action;
+    const issue =
+      runId &&
+      verifyRead &&
+      (!readActions || (typeof action === "string" && readActions.includes(action)))
+        ? captureToolReadReceipt({ runId, toolName: tool.name, toolCallId, arguments: params })
+        : undefined;
     const pending =
       memoryAudience &&
       resolveMemoryCapabilityRegistration(registry.memoryCapabilities)?.pluginId === entry.pluginId
@@ -83,12 +101,25 @@ export function bindPluginToolCallbacks(
       () =>
         invoke(() => {
           const execute = (executionSignal?: AbortSignal) =>
-            tool.execute(toolCallId, params, executionSignal, onUpdate);
+            executor && verifyRead
+              ? executor(toolCallId, params, executionSignal, onUpdate)
+              : tool.execute(toolCallId, params, executionSignal, onUpdate);
           return signal ? runWithTrackedCancellation(signal, execute) : execute();
         }),
       registry,
     );
-    return bindPluginInlineViewInvocation(result, entry.pluginId, tool.name, toolCallId);
+    const bound = bindPluginInlineViewInvocation(
+      withoutToolReadReceipt(result),
+      entry.pluginId,
+      tool.name,
+      toolCallId,
+    );
+    return issue &&
+      verifyRead?.(toolCallId, result) &&
+      !signal?.aborted &&
+      !isToolResultError(result)
+      ? issue(bound)
+      : bound;
   };
   const callbacks = {
     execute: executeBound,

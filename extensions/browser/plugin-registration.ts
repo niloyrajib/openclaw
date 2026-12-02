@@ -36,6 +36,7 @@ import {
 } from "./src/browser-runtime-state.js";
 import { createBrowserToolDefinition } from "./src/browser-tool-description.js";
 import { getGatewayExtensionRelayModule } from "./src/browser/extension-relay.runtime.js";
+import { isConfirmedBrowserRead } from "./src/browser/read-evidence.js";
 import {
   initializeBrowserSessionTabStore,
   drainBrowserSessionTabStore,
@@ -79,23 +80,43 @@ type BrowserToolOptions = NonNullable<
   Parameters<typeof import("./src/browser-tool.js").createBrowserTool>[0]
 >;
 
+const completedReads = new WeakMap<
+  object,
+  { execute: AnyAgentTool["execute"]; toolCallId: string }
+>();
+
+export function verifyToolRead(call: {
+  execute: object;
+  toolCallId: string;
+  result: object;
+}): boolean {
+  const read = completedReads.get(call.result);
+  return (
+    read?.execute === call.execute &&
+    read.toolCallId === call.toolCallId &&
+    completedReads.delete(call.result)
+  );
+}
+
 function createLazyBrowserTool(
-  opts?: BrowserToolOptions,
-  config?: OpenClawPluginToolContext["runtimeConfig"],
+  opts: BrowserToolOptions,
+  config: OpenClawPluginToolContext["runtimeConfig"],
 ): AnyAgentTool {
   const { binding, capabilities, metadata } = createBrowserToolDefinition(opts, () => config);
-  return {
-    ...metadata,
-    execute: async (toolCallId, args, signal, onUpdate) => {
-      const { createBrowserTool } = await loadBrowserRegistrationRuntimeModule();
-      const tool = createBrowserTool({
-        ...opts,
-        ...(binding ? { runToolBinding: binding } : {}),
-        toolCapabilities: capabilities,
-      });
-      return await tool.execute(toolCallId, args, signal, onUpdate);
-    },
+  const execute: AnyAgentTool["execute"] = async (toolCallId, args, signal, onUpdate) => {
+    const { createBrowserTool } = await loadBrowserRegistrationRuntimeModule();
+    const tool = createBrowserTool({
+      ...opts,
+      ...(binding ? { runToolBinding: binding } : {}),
+      toolCapabilities: capabilities,
+    });
+    const result = await tool.execute(toolCallId, args, signal, onUpdate);
+    if (isConfirmedBrowserRead(result)) {
+      completedReads.set(result, { execute, toolCallId });
+    }
+    return result;
   };
+  return { ...metadata, execute };
 }
 
 function createBrowserToolOptions(ctx: OpenClawPluginToolContext): BrowserToolOptions {

@@ -19,6 +19,7 @@ import { buildPayloads } from "./embedded-agent-runner/run/payloads.test-helpers
 import { createSubscribedSessionHarness } from "./embedded-agent-subscribe.e2e-harness.js";
 import { makeAgentAssistantMessage } from "./test-helpers/agent-message-fixtures.js";
 import { inferToolMetaFromArgsCore } from "./tool-display.js";
+import { captureToolReadReceipt } from "./tool-effect-receipt.js";
 import { registerHeadlessToolSearchCatalog } from "./tool-search-catalog.js";
 import { toolSearchTestModel } from "./tool-search-loop.test-support.js";
 import { createToolSearchCatalogRef, createToolSearchTools } from "./tool-search.js";
@@ -60,6 +61,33 @@ function failed(
 
 describe("tool terminal outcome observer", () => {
   afterEach(() => resetAdjustedParamsByToolCallIdForTests());
+
+  it.each([
+    ["run:attempt", "browser", "same-call", "navigate"],
+    ["run:attempt", "other", "same-call", "snapshot"],
+    ["run:attempt", "browser", "another-call", "snapshot"],
+    ["run", "browser", "attempt:same-call", "snapshot"],
+    ["another-run", "browser", "same-call", "snapshot"],
+  ])("rejects a read receipt replayed for %s/%s/%s/%s", (runId, toolName, toolCallId, action) => {
+    const call = {
+      runId: "run:attempt",
+      toolName: "browser",
+      toolCallId: "same-call",
+      arguments: { action: "snapshot" },
+    };
+    const result = captureToolReadReceipt(call)!(jsonResult({}));
+    const terminal = createToolTerminalObserver(runId)({
+      toolName,
+      toolCallId,
+      arguments: { action },
+      result,
+      outcome: "success",
+    });
+    expect(terminal).toMatchObject({
+      sideEffectEvidence: true,
+      effectReceipt: { state: "uncertain" },
+    });
+  });
 
   it.each([
     {
