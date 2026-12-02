@@ -96,6 +96,10 @@ type AutomationNoticeOwner = {
   jobId: string;
   /** The selected scheduled slot, independent of a later manual or early occurrence. */
   notBeforeRunAtMs?: number;
+  /** The saved record a restored notice came from; one queued occurrence per record. */
+  durableKey?: string;
+  /** Reports whether a started run adopted the notice, as receipt settlement does. */
+  onSettled?: (adopted: boolean) => void;
   assertCurrent: () => void;
   prepare?: () => Promise<PreparedAutomationNotice>;
   coalescing?: { key: string; assertCurrent: () => void };
@@ -416,6 +420,14 @@ export function enqueueAutomationSystemEvent(
   automation: AutomationNoticeOwner,
 ): "queued" | "coalesced" {
   automation.assertCurrent();
+  if (
+    automation.durableKey !== undefined &&
+    getSessionQueue(options.sessionKey)?.queue.some(
+      (event) => turnOwners.get(event)?.automation?.durableKey === automation.durableKey,
+    )
+  ) {
+    return "coalesced";
+  }
   const coalescing = automation.coalescing;
   let coalesced = false;
   if (coalescing) {
@@ -470,7 +482,21 @@ export function enqueueAutomationSystemEvent(
     throw new Error("Deferred automation event was not accepted");
   }
   turnOwners.set(event, { cancel: () => {}, started: false, automation });
+  if (automation.onSettled) {
+    receiptSettlements.set(event, automation.onSettled);
+  }
   return "queued";
+}
+
+/** Withdraws a deferred notice whose acceptance failed before any turn adopted it. */
+export function withdrawAutomationSystemEvent(sessionKey: string, durableKey: string): void {
+  const event = getSessionQueue(sessionKey)?.queue.find((candidate) => {
+    const owner = turnOwners.get(candidate);
+    return !owner?.started && owner?.automation?.durableKey === durableKey;
+  });
+  if (event) {
+    consumeSelectedSystemEventEntries(sessionKey, [event]);
+  }
 }
 
 export async function prepareAutomationSystemEvents(

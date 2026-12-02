@@ -61,6 +61,17 @@ export async function executeJobCore(
   if (abortSignal?.aborted) {
     return resolveAbortError();
   }
+  const sessionEventTarget = preparesCronSessionEvents(job)
+    ? state.deps.resolveSessionEventTarget?.({
+        agentId: job.agentId,
+        sessionKey: resolveCronSessionTargetSessionKey(job.sessionTarget),
+      })
+    : undefined;
+  // Restore before any skip below: every attempt keeps the saved notices it does not start with.
+  const settleSavedNotices =
+    sessionEventTarget?.agentId && sessionEventTarget.sessionKey
+      ? await state.deps.restoreDeferredSessionEvents?.(job, job.state.runningAtMs)
+      : undefined;
   const ownerTransferError = resolveCronOwnerTransferRecoveryError(job);
   if (ownerTransferError) {
     return { status: "error", error: ownerTransferError, executionStarted: false };
@@ -185,25 +196,19 @@ export async function executeJobCore(
   let sessionPreparation: CronSessionRunPreparation | undefined;
   let occurrence: ScheduledOccurrence | undefined;
   try {
-    if (preparesCronSessionEvents(job)) {
-      const target = state.deps.resolveSessionEventTarget?.({
-        agentId: job.agentId,
-        sessionKey: resolveCronSessionTargetSessionKey(job.sessionTarget),
-      });
-      if (target?.agentId && target.sessionKey) {
-        const { prepareAutomationSystemEvents } = await import("../../infra/system-events.js");
-        sessionPreparation = {
-          agentId: target.agentId,
-          sessionKey: target.sessionKey,
-          notices: await prepareAutomationSystemEvents(
-            resolveSystemEventQueueKey(target.sessionKey, target.agentId),
-            job.id,
-            job.state.runningAtMs,
-          ),
-        };
-        assertCurrent();
-        sessionPreparation.notices.assertCurrent();
-      }
+    if (sessionEventTarget?.agentId && sessionEventTarget.sessionKey) {
+      const { prepareAutomationSystemEvents } = await import("../../infra/system-events.js");
+      sessionPreparation = {
+        agentId: sessionEventTarget.agentId,
+        sessionKey: sessionEventTarget.sessionKey,
+        notices: await prepareAutomationSystemEvents(
+          resolveSystemEventQueueKey(sessionEventTarget.sessionKey, sessionEventTarget.agentId),
+          job.id,
+          job.state.runningAtMs,
+        ),
+      };
+      assertCurrent();
+      sessionPreparation.notices.assertCurrent();
     }
     if (job.payload.kind === "agentTurn" && job.payload.skipIfScratchEmpty) {
       const snapshot = await readCronScratchSnapshotByKey(
@@ -427,6 +432,15 @@ export async function executeJobCore(
   } finally {
     occurrence?.release();
     sessionPreparation?.notices.release();
+    try {
+      await settleSavedNotices?.();
+    } catch (error) {
+      // A started turn must not be retried because its post-delivery cleanup failed.
+      state.deps.log.warn(
+        { jobId: job.id, error: String(error) },
+        "cron: adopted notices await cleanup",
+      );
+    }
   }
 }
 
