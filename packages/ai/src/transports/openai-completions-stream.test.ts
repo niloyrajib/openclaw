@@ -513,7 +513,10 @@ describe("OpenAI-compatible provider processing timing", () => {
             timings: { prompt_ms: 100, predicted_ms: 200 },
           }),
           makeCompletionsChunk({}, "stop", { timings: { prompt_ms: 3, predicted_ms: 5 } }),
-          { ...usageChunk(2), timings: { prompt_ms: 1.25, predicted_ms: 2.5 } },
+          {
+            ...usageChunk(2),
+            timings: { prompt_ms: 1.25, predicted_ms: 2.5, predicted_per_second: 24.5 },
+          },
         ],
         direct ? { mode: "direct", beforeContentBlock() {} } : undefined,
       );
@@ -521,6 +524,7 @@ describe("OpenAI-compatible provider processing timing", () => {
         previousDiagnostic,
         { type: "provider_timing", timestamp: expect.any(Number), details: { processingMs: 3.75 } },
       ]);
+      expect(output.usage.generationTokensPerSecond).toBe(24.5);
     },
   );
 
@@ -535,6 +539,20 @@ describe("OpenAI-compatible provider processing timing", () => {
     ]);
     expect(output.diagnostics).toBeUndefined();
   });
+
+  it.each([false, true])(
+    "keeps the reply when the terminal timing is null (direct=%s)",
+    async (direct) => {
+      const { output, run } = streamFixture();
+      await run(
+        [makeCompletionsChunk({ content: "ok" }, "stop", { timings: null }), usageChunk(2)],
+        direct ? { mode: "direct", beforeContentBlock() {} } : undefined,
+      );
+      expect(output.content).toEqual([{ type: "text", text: "ok" }]);
+      expect(output.diagnostics).toBeUndefined();
+      expect(output.usage.generationTokensPerSecond).toBeUndefined();
+    },
+  );
 
   it.each([false, true])(
     "does not publish timing after cancellation (direct=%s)",
