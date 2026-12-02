@@ -112,6 +112,7 @@ export function closeRelaySession(
     }
     return session.closing.completion;
   }
+  session.heldOutput.release();
   const completion = createDeferredCore();
   const closing: NonNullable<RelaySession["closing"]> = {
     reason,
@@ -453,6 +454,18 @@ export function cancelTalkRealtimeRelayProviderToolCall(
   ) {
     return undefined;
   }
+  if (
+    forcedConsult &&
+    session.harness.forcedConsults.releaseAdoptedNativeCall(forcedConsult, providerCallId)
+  ) {
+    // An adopted call only rides along. The person's transcript still owns the consult,
+    // which now answers without this call.
+    session.toolCalls.markAgentCompleted([mappedRelayCallId]);
+    session.toolCalls.markProviderCompleted([providerCallId]);
+    session.providerToolCallIds.delete(mappedRelayCallId);
+    session.relayToolCallIdsByProviderId.delete(providerCallId);
+    return undefined;
+  }
   if (forcedConsult) {
     session.harness.forcedConsults.markCancelled(forcedConsult);
     if (!session.toolCalls.markCancelled([relayCallId], ensureRelayTurn(session))) {
@@ -629,6 +642,7 @@ export async function cancelTalkRealtimeRelayTurn(params: {
     }
     // Continuous providers cannot confirm a cancelled response. Explicit stops end
     // the session through its graceful owner instead of waiting for that event.
+    session.heldOutput.clearAudio();
     cancelRelayTurn(session, turnId, reason);
     await closeRelaySession(session, "completed", {
       disposition: "abort",
@@ -671,6 +685,8 @@ export async function cancelTalkRealtimeRelayTurn(params: {
       nativeCallIds,
     });
   }
+  // What the provider already sent belongs before this cancellation, not behind its clear.
+  session.heldOutput.clearAudio();
   session.outputOwnership.phase = "cancelling";
   session.outputOwnership.turnId = turnId;
   const cancellationDrained = (session.outputOwnership.drain = createDeferredCore());
