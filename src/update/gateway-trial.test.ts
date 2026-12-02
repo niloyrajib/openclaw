@@ -219,8 +219,9 @@ it.each([undefined, "offline", "pending", "trial", "restoring"] as const)(
       expect(runCommandWithTimeout).not.toHaveBeenCalled();
     } else {
       expect(runCommandWithTimeout).toHaveBeenCalledOnce();
-      expect(vi.mocked(runCommandWithTimeout).mock.calls[0]?.[0]).toEqual(
-        expect.arrayContaining(["update", "plugins", "--json"]),
+      expect(runCommandWithTimeout).toHaveBeenCalledWith(
+        expect.arrayContaining(["update", "plugins", "--json", "--maintenance-parent", "gateway"]),
+        expect.anything(),
       );
       expect(await readTrial()).toBeNull();
       expect(await getUpdateRunStatusAsync()).toEqual({});
@@ -899,7 +900,7 @@ it("finishes a ready update before plugin work can be aborted", async ({ signal 
     `import { spawn } from "node:child_process";
 spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000);"], { stdio: "ignore" });
 setInterval(() => {}, 60_000);
-process.stdout.write("maintenance-ready\\n");`,
+process.stdout.write("maintenance-ready:" + process.pid + "\\n");`,
   );
   const actualExec = await vi.importActual<typeof ProcessExec>("../process/exec.js");
   const actualWatcher = await vi.importActual<typeof watcherModule>(
@@ -912,16 +913,16 @@ process.stdout.write("maintenance-ready\\n");`,
   const entered = Promise.withResolvers<void>();
   const stopped = Promise.withResolvers<SpawnResult>();
   let childPid: number | undefined;
+  let readiness = "";
   let commandFinished = false;
   vi.mocked(runCommandWithTimeout).mockImplementationOnce(async (argv, options) => {
     const result = await actualExec.runCommandWithTimeout(argv, {
       ...(typeof options === "number" ? { timeoutMs: options } : options),
-      input: "",
-      beforeInput: (pid) => {
-        childPid = pid;
-      },
       onOutputChunk: (chunk) => {
-        if (chunk.toString().includes("maintenance-ready")) {
+        readiness += chunk.toString();
+        const match = /maintenance-ready:(\d+)\n/u.exec(readiness);
+        if (match) {
+          childPid = Number(match[1]);
           entered.resolve();
         }
       },

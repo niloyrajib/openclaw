@@ -64,6 +64,7 @@ export function schedulePluginMaintenance(): void {
           root,
           node: process.execPath,
           env: process.env,
+          maintenanceParent: "gateway",
           channel: resolveEffectiveUpdateChannel({
             configChannel: storedChannel,
             currentVersion: VERSION,

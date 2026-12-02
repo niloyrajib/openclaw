@@ -224,7 +224,8 @@ process.exit(result.status ?? 1);
         ">=1",
         true,
         state === undefined || agent === undefined ? undefined : { state, agent },
-        `fs.writeFileSync(${JSON.stringify(marker)}, 'maintained');
+        `if (process.argv.includes('--maintenance-parent')) process.exit(2);
+       fs.writeFileSync(${JSON.stringify(marker)}, 'maintained');
        console.log(JSON.stringify({status:'ok',changed:false,warnings:[],sync:{changed:false,switchedToBundled:[],switchedToNpm:[],warnings:[],errors:[]},npm:{outcomes:[]}}));`,
         version,
       );
