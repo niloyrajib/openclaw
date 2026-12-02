@@ -647,7 +647,7 @@ struct OpenClawApp: App {
         }
         #endif
         OpenClawAppModelRegistry.appModel = appModel
-        _appearanceModel = State(initialValue: AppAppearanceModel())
+        _appearanceModel = State(initialValue: appModel.appearanceModel)
         _appModel = State(initialValue: appModel)
         _voiceLiveActivityCoordinator = State(initialValue: VoiceLiveActivityCoordinator())
         _gatewayController = State(
@@ -668,6 +668,7 @@ struct OpenClawApp: App {
                 .tint(OpenClawBrand.defaultTint)
                 .font(OpenClawType.body)
                 .environment(self.appearanceModel)
+                .environment(\.openClawNativeAppearance, self.appearanceModel.appearance)
                 .preferredColorScheme(self.appearanceModel.preference.colorScheme)
                 .environment(self.appModel)
                 .environment(self.appModel.voiceWake)
