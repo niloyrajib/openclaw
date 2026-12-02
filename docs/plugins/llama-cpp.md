@@ -455,10 +455,17 @@ exception.
 Reasoning output and reasoning-effort controls are separate capabilities.
 Automatic discovery advertises effort selection only when the server reports
 chat-template support for reasoning effort. A missing or false value does not
-establish that the model cannot produce reasoning output. Automatic
-thinking-control metadata still uses that effort capability; this integration
-does not add independent reasoning detection. Explicit configured reasoning and
-compatibility overrides remain authoritative, without model-name inference.
+establish that the model cannot produce reasoning output. Discovery also marks
+a model as reasoning when the chat template from `/props` reads
+`enable_thinking` as a template argument, the variable OpenClaw sets to turn
+thinking off. Such a model offers thinking levels, but without effort support
+every level other than off behaves the same. A template that only keeps its own
+`enable_thinking` field, such as one switched by `/think` message text, stays
+non-reasoning. Explicit configured reasoning and compatibility overrides
+remain authoritative, without model-name inference. A configured model row
+without `reasoning` counts as `reasoning: false`, so detection applies only to
+models without a row. Setup in OpenClaw 2026.11.13 and 2026.12.1 saved rows
+with `reasoning: false`; set `reasoning: true` on the row or remove it.
 
 When both limits are reported, OpenClaw keeps the model's native capacity in
 `contextWindow` and the effective serving limit in `contextTokens`.
